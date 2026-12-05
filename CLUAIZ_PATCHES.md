@@ -64,6 +64,8 @@ evicted after it was asked is read by page faults again on Windows (as with the 
 
 ## 2. Earlier fork-only commits
 
+Latest upstream merge: upstream tag `b13004` (`a105b1924`, 2026-12-05, 597 upstream commits after `e574a17b0`), merged on 2026-12-05 with no conflicts; `git diff --stat b13004 HEAD` lists the same fork files as below. The Engine's Rust mirrors of `mtmd_gen_audio_info` and `mtmd_helper_gen_audio_inp` (`engine/llama/src/ffi/mtmd.rs`) were updated for the fields upstream added.
+
 From `git log e574a17b0..17d1465f0 --no-merges` (2026-11-22). `e574a17b0` is the upstream side of the last
 merge (`90a3d489b`, upstream at "model : metal : workaround fusion for LFM3 (#32296)", 2026-11-15). What each
 commit still changes today was read with `git show <commit>` and `git diff e574a17b0 HEAD -- <file>`
