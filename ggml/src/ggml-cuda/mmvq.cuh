@@ -2,6 +2,16 @@
 
 #define MMVQ_MAX_BATCH_SIZE 8 // Max. batch size for which to use MMVQ kernels.
 
+// Wider ncols_dst kernels. Only instantiated for quantization types that have no MMQ kernel
+// (Q1_0 / Q1_0_g128), where MMVQ is the only available path and per-launch weight re-reads
+// dominate prompt processing throughput.
+#define MMVQ_MAX_BATCH_SIZE_WIDE 32
+
+// Whether the type has 16- and 32-column MMVQ kernels in addition to the 1-8 range above.
+constexpr bool ggml_cuda_mmvq_has_wide_ncols(ggml_type type) {
+    return type == GGML_TYPE_Q1_0 || type == GGML_TYPE_Q1_0_g128;
+}
+
 // Returns the maximum batch size for which MMVQ should be used for MUL_MAT_ID,
 // based on the quantization type and GPU architecture (compute capability).
 int get_mmvq_mmid_max_batch(ggml_type type, int cc);

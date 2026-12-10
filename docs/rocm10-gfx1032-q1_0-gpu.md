@@ -100,6 +100,10 @@ dispatcher. So the fix is:
 * `ggml-cuda.cu`: treat `Q1_0`/`Q1_0_g128` as MMVQ-only types and ignore the batch-size gate.
 * `mmvq.cu`: inside `ggml_cuda_mul_mat_vec_q`, process `ncols_dst` in chunks of `MMVQ_MAX_BATCH_SIZE`,
   offsetting `src1_q8_1`, `ids_d` and `dst_d` per chunk, so prompt-sized batches still work.
+* `mmvq.cu` / `mmvq.cuh`: types for which `ggml_cuda_mmvq_has_wide_ncols()` is true (`Q1_0`,
+  `Q1_0_g128`) additionally get `ncols_dst` 16 and 32 specializations, and the chunk loop picks the
+  widest kernel that fits the remaining columns instead of always using 8. This cuts the number of
+  full passes over the weight matrix for prompt-sized batches. Other types are unchanged.
 
 Resulting behaviour on the RX 6600M with `-ngl 99`, `Bonsai-4B-Q1_0.gguf`, `-c 2048`, `-t 8`:
 
@@ -107,6 +111,22 @@ Resulting behaviour on the RX 6600M with `-ngl 99`, `Bonsai-4B-Q1_0.gguf`, `-c 2
 |---|---|---|
 | Prompt | 11.2 t/s | 278–468 t/s |
 | Generation | 6.5 t/s | 96–110 t/s |
+
+Effect of the wide specializations, measured through `/completion` timings on `llama-server`
+(`-ngl 99 -c 4096`, `temperature 0`, median of 3 runs, same prompt repeated):
+
+| prompt tokens | 8-column chunks | 8/16/32-column chunks | delta |
+|---:|---:|---:|---:|
+| 47 | 417.7 t/s | 444.8 t/s | +6.5% |
+| 139 | 464.6 t/s | 505.0 t/s | +8.7% |
+| 553 | 451.1 t/s | 493.7 t/s | +9.4% |
+
+Generation speed is unaffected (~104 t/s).
+
+`llama-bench` is not usable as the harness: it aborts (`0xC0000409`, `ggml-cuda.cu:102 ROCm error`)
+on this model even with a `-p 8` test and even on the pre-specialization build. Use the
+`llama-server` timings instead — note that `llama-cli --show-timings` writes through the Windows
+console handle and therefore disappears when stdout/stderr are redirected to a file.
 
 Memory breakdown at `-c 4096`: `ROCm0 1417 = model 540 + context 576 + compute 301`, host `~70 MiB` —
 all 36 layers resident on the GPU.
@@ -130,7 +150,8 @@ all 36 layers resident on the GPU.
 ## 6. Still open
 
 * MMQ for these types is not enabled: needs a `Q1_0_g128` `mmq_type_traits` specialization plus the
-  accuracy investigation upstream flagged. Until then prompt throughput is capped by the 8-column MMVQ
-  chunking; adding a 16/32-column `ncols_dst` specialization to MMVQ is the cheaper win.
+  accuracy investigation upstream flagged. The 16/32-column MMVQ specialization is in place (§4), but
+  prompt throughput is still launch-bound above 32 columns — going past that would need more kernel
+  instantiation (register and shared-memory pressure grows with `ncols_dst`) or a real MMQ path.
 * The TheRock runtime directory (`run-hip/`) cannot create a hipBLAS handle at all — any offload there
   aborts, independent of the model type. Not investigated further.
