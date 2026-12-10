@@ -149,3 +149,11 @@ node_modules/
 __pycache__/
 target/
 coverage/
+
+# Local ROCm runtime assemblies: copied DLL / lib / kpack trees (~1.5 GB, per-machine paths)
+/run-hip/
+/run-hip10/
+
+# Keep the portable launchers at repo root visible despite the global *.bat rule
+!/run-hip10.bat
+!/run-bonsai.bat
