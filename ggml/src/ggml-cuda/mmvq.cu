@@ -1137,11 +1137,22 @@ void ggml_cuda_mul_mat_vec_q(
 
     const int64_t ids_stride = ids ? ids->nb[1] / ggml_type_size(ids->type) : 0;
 
-    mul_mat_vec_q_switch_type(
-        src0->data, src0->type, src1_q8_1.get(), ids_d, fusion_local, dst_d, ne00,
-        ne01,              ncols_dst,     s01, stride_col_y,     stride_col_dst,
-        ne02, nchannels_y, nchannels_dst, s02, stride_channel_y, stride_channel_dst,
-        ne03,              ne3,           s03, s13,              s3,               ids_stride, stream);
+    // ncols_dst can exceed MMVQ_MAX_BATCH_SIZE for types that have no MMQ kernel (Q1_0 / Q1_0_g128):
+    // process the destination columns in chunks of at most MMVQ_MAX_BATCH_SIZE.
+    const int64_t ncols_chunk = MMVQ_MAX_BATCH_SIZE;
+    for (int64_t c0 = 0; c0 < ncols_dst; c0 += ncols_chunk) {
+        const int64_t ncols_dst_i = (ncols_dst - c0) < ncols_chunk ? (ncols_dst - c0) : ncols_chunk;
+
+        mul_mat_vec_q_switch_type(
+            src0->data, src0->type,
+            (const char *) src1_q8_1.get() + c0*stride_col_y*sizeof(block_q8_1),
+            ids_d ? ids_d + c0*ids_stride : nullptr,
+            fusion_local,
+            dst_d + c0*stride_col_dst, ne00,
+            ne01,              ncols_dst_i,   s01, stride_col_y,     stride_col_dst,
+            ne02, nchannels_y, nchannels_dst, s02, stride_channel_y, stride_channel_dst,
+            ne03,              ne3,           s03, s13,              s3,               ids_stride, stream);
+    }
 }
 
 void ggml_cuda_op_mul_mat_vec_q(

@@ -2262,9 +2262,12 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32;
     bool use_mul_mat_f     = !ggml_is_quantized(src0->type)
         && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32;
+    // Q1_0 / Q1_0_g128 have no MMQ kernel (disabled upstream) and the cuBLAS fallback aborts on some
+    // AMD RDNA2 setups (hipblasCreate failure), so route them through the MMVQ kernel for any batch size.
+    const bool mmvq_only_type = src0->type == GGML_TYPE_Q1_0 || src0->type == GGML_TYPE_Q1_0_g128;
     bool use_mul_mat_vec_q = ggml_is_quantized(src0->type) && !bad_padding_clear
         && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32
-        && src1->ne[1] <= MMVQ_MAX_BATCH_SIZE;
+        && (src1->ne[1] <= MMVQ_MAX_BATCH_SIZE || mmvq_only_type);
     bool use_mul_mat_q     = ggml_is_quantized(src0->type) && !bad_padding_clear
         && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32;
 
