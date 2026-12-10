@@ -113,11 +113,16 @@ all 36 layers resident on the GPU.
 
 ## 5. Tooling notes (Windows / llama-cli b9242)
 
-* `-no-cnv` and `-st` no longer exist in `llama-cli`; it answers
-  `--no-conversation is not supported by llama-cli, please use llama-completion instead` and then stays
-  in the interactive loop. To run it non-interactively from a script, feed `/exit` on stdin:
-  `llama-cli ... < exit.txt > out.log 2> err.log`. Without that the process never exits and produces
-  megabytes of `> ` prompts.
+* `llama-cli` always runs in conversation mode: `-no-cnv` / `--no-conversation` is rejected with
+  `--no-conversation is not supported by llama-cli, please use llama-completion instead`. Use `-st`
+  (`--single-turn`) instead — it renders the answer and then exits. Without either, the process stays
+  in the REPL once stdin hits EOF and emits megabytes of `> ` prompts.
+* Launchers at the repo root: `run-hip10.bat` (ROCm 10.1.0 runtime, GPU offload) and `run-bonsai.bat`
+  (TheRock runtime, CPU only — see §6 for why). Both are parameterised through environment variables
+  (`MODEL`, `RUNDIR`, `NGL`, `THREADS`, `CTX`, `NPREDICT`, `QPROMPT`, `CONV`, `ROCM_CORE`,
+  `ROCM_TMP`, `LLAMA_CLI`) and read an optional `run-local.cmd` next to them for per-machine
+  defaults. The `run-hip/` and `run-hip10/` runtime directories themselves stay gitignored: the
+  DLLs/kpack are not portable, assemble them per §2.
 * Do not name a batch variable `%PROMPT%` — cmd expands it to its own prompt string (`$P$G`).
 * Launching long-running GPU processes from a wrapper that waits on redirected handles can hang for
   minutes after the child has finished; poll the log file instead of waiting on the process.

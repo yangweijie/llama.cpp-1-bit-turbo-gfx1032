@@ -157,3 +157,6 @@ coverage/
 # Keep the portable launchers at repo root visible despite the global *.bat rule
 !/run-hip10.bat
 !/run-bonsai.bat
+
+# Per-machine launcher defaults (MODEL path etc.) sourced by the launchers above
+/run-local.cmd
