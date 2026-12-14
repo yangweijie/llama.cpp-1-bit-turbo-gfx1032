@@ -102,6 +102,7 @@ typedef sycl::half2 ggml_half2;
 // RotorQuant QR constants (elements decoded per dequantize call = 2; step between calls = 1)
 #define QR_PLANAR3 1  // dequantize_planar3_0 decodes 2 elements at iqs, iqs+1
 #define QR_PLANAR4 1  // dequantize_planar4_0 decodes 2 elements at iqs, iqs+1
+#define QR_PLANAR6 1  // dequantize_planar6_0 decodes 2 elements at iqs, iqs+1
 #define QR_ISO3    1  // dequantize_iso3_0 decodes 2 elements at iqs, iqs+1
 #define QR_ISO4    1  // dequantize_iso4_0 decodes 2 elements at iqs, iqs+1
 
@@ -197,46 +198,65 @@ typedef struct {
 } block_q1_0_g128;
 static_assert(sizeof(block_q1_0_g128) == sizeof(ggml_half) + QK1_0_g128 / 8, "wrong q1_0_g128 block size/padding");
 
+// RotorQuant blocks are 64 elements wide so that head dims of 64, 128 and 256 all
+// divide evenly (blck_size must divide ne[0] of the KV cache rows). The rotation
+// itself may span several blocks - only the scale (norm) is per block.
+//
 // RotorQuant: PlanarQuant 3-bit (Givens-rotation, 8 centroids via 2-bit magnitude + 1-bit sign)
-#define QK_PLANAR3  128
+#define QK_PLANAR3   64
 #define NL_PLANAR3    8
 typedef struct {
     ggml_half norm;             // scale factor = max(|x|) over the block
-    uint8_t   qs[QK_PLANAR3/4]; // 32 bytes: 2-bit magnitude index per element, packed 4 per byte
-    uint8_t   signs[QK_PLANAR3/8]; // 16 bytes: 1 sign bit per element, packed 8 per byte
+    uint8_t   qs[QK_PLANAR3/4]; // 16 bytes: 2-bit magnitude index per element, packed 4 per byte
+    uint8_t   signs[QK_PLANAR3/8]; // 8 bytes: 1 sign bit per element, packed 8 per byte
 } block_planar3_0;
 static_assert(sizeof(block_planar3_0) == sizeof(ggml_half) + QK_PLANAR3/4 + QK_PLANAR3/8,
               "wrong block_planar3_0 size/padding");
 
 // RotorQuant: PlanarQuant 4-bit (Givens-rotation, 16 centroids, nibble-packed)
-#define QK_PLANAR4  128
+#define QK_PLANAR4   64
 #define NL_PLANAR4   16
 typedef struct {
     ggml_half norm;             // scale factor = max(|x|) over the block
     ggml_half rnorm;            // reciprocal: 1/norm (precomputed for fast encode)
-    uint8_t   qs[QK_PLANAR4/2]; // 64 bytes: 4-bit index per element, nibble-packed
+    uint8_t   qs[QK_PLANAR4/2]; // 32 bytes: 4-bit index per element, nibble-packed
 } block_planar4_0;
 static_assert(sizeof(block_planar4_0) == 2*sizeof(ggml_half) + QK_PLANAR4/2,
               "wrong block_planar4_0 size/padding");
 
+// RotorQuant: PlanarQuant 6-bit (Givens-rotation, 64 centroids, 4 values per 3 bytes)
+//
+// 6 bits per element. Four consecutive values are packed into one 24-bit little-endian
+// word: word = q0 | q1<<6 | q2<<12 | q3<<18, so the group of four starts at a byte
+// boundary. 48 bytes per 64-element block, 52 bytes total (6.5 bit/element).
+#define QK_PLANAR6   64
+#define NL_PLANAR6   64
+typedef struct {
+    ggml_half norm;              // scale factor = max(|x|) over the block
+    ggml_half rnorm;             // reciprocal: 1/norm (precomputed for fast encode)
+    uint8_t   qs[QK_PLANAR6*3/4]; // 48 bytes: 6-bit index per element, 4 values per 3 bytes
+} block_planar6_0;
+static_assert(sizeof(block_planar6_0) == 2*sizeof(ggml_half) + QK_PLANAR6*3/4,
+              "wrong block_planar6_0 size/padding");
+
 // RotorQuant: IsoQuant 3-bit (Hadamard/isometric rotation, 8 centroids via 2-bit magnitude + 1-bit sign)
-#define QK_ISO3  128
+#define QK_ISO3   64
 #define NL_ISO3    8
 typedef struct {
     ggml_half norm;           // scale factor = max(|x|) over the block
-    uint8_t   qs[QK_ISO3/4];  // 32 bytes: 2-bit magnitude index per element, packed 4 per byte
-    uint8_t   signs[QK_ISO3/8]; // 16 bytes: 1 sign bit per element, packed 8 per byte
+    uint8_t   qs[QK_ISO3/4];  // 16 bytes: 2-bit magnitude index per element, packed 4 per byte
+    uint8_t   signs[QK_ISO3/8]; // 8 bytes: 1 sign bit per element, packed 8 per byte
 } block_iso3_0;
 static_assert(sizeof(block_iso3_0) == sizeof(ggml_half) + QK_ISO3/4 + QK_ISO3/8,
               "wrong block_iso3_0 size/padding");
 
 // RotorQuant: IsoQuant 4-bit (Hadamard/isometric rotation, 16 centroids, nibble-packed)
-#define QK_ISO4  128
+#define QK_ISO4   64
 #define NL_ISO4   16
 typedef struct {
     ggml_half norm;           // scale factor = max(|x|) over the block
     ggml_half rnorm;          // reciprocal: 1/norm (precomputed for fast encode)
-    uint8_t   qs[QK_ISO4/2];  // 64 bytes: 4-bit index per element, nibble-packed
+    uint8_t   qs[QK_ISO4/2];  // 32 bytes: 4-bit index per element, nibble-packed
 } block_iso4_0;
 static_assert(sizeof(block_iso4_0) == 2*sizeof(ggml_half) + QK_ISO4/2,
               "wrong block_iso4_0 size/padding");

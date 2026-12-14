@@ -389,6 +389,7 @@ const std::vector<ggml_type> kv_cache_types = {
     GGML_TYPE_Q5_1,
     GGML_TYPE_PLANAR3_0,
     GGML_TYPE_PLANAR4_0,
+    GGML_TYPE_PLANAR6_0,
     GGML_TYPE_ISO3_0,
     GGML_TYPE_ISO4_0,
     GGML_TYPE_TQ3_0,
@@ -2005,7 +2006,10 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         string_format(
             "KV cache data type for K\n"
             "allowed values: %s\n"
-            "(default: %s)",
+            "(default: %s)\n"
+            "note: the RotorQuant types (planar3/planar4/planar6/iso3/iso4) are V-only - they are\n"
+            "rejected for K because 6 bits is already too coarse for K (PPL 75.4 -> 110.7 on a f16\n"
+            "reference); keep K at f16/f32/q8_0 and use them with -ctv instead",
             get_all_kv_cache_types().c_str(),
             ggml_type_name(params.cache_type_k)
         ),

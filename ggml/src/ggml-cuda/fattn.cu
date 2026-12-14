@@ -314,13 +314,74 @@ static void ggml_cuda_flash_attn_ext_vec(ggml_backend_cuda_context & ctx, ggml_t
     FATTN_VEC_CASES_ALL_D(GGML_TYPE_Q4_0, GGML_TYPE_Q4_0)
     FATTN_VEC_CASES_ALL_D(GGML_TYPE_Q8_0, GGML_TYPE_Q8_0)
     FATTN_VEC_CASES_ALL_D(GGML_TYPE_BF16, GGML_TYPE_BF16)
+    // q8_0 K + f16 V (and mirror): upstream only compiles these with FA_ALL_QUANTS,
+    // which left -ctk q8_0 -ctv f16 without a vec instance -> CPU fallback in pp.
+    FATTN_VEC_CASES_ALL_D(GGML_TYPE_Q8_0, GGML_TYPE_F16)
+    FATTN_VEC_CASES_ALL_D(GGML_TYPE_F16,  GGML_TYPE_Q8_0)
 #endif // GGML_CUDA_FA_ALL_QUANTS
 
     // RotorQuant: F16 K + quantized V (always available)
     FATTN_VEC_CASES_ALL_D(GGML_TYPE_F16, GGML_TYPE_PLANAR3_0)
     FATTN_VEC_CASES_ALL_D(GGML_TYPE_F16, GGML_TYPE_PLANAR4_0)
+    FATTN_VEC_CASES_ALL_D(GGML_TYPE_F16, GGML_TYPE_PLANAR6_0)
     FATTN_VEC_CASES_ALL_D(GGML_TYPE_F16, GGML_TYPE_ISO3_0)
     FATTN_VEC_CASES_ALL_D(GGML_TYPE_F16, GGML_TYPE_ISO4_0)
+
+    // RotorQuant: quantized K (64-element blocks -> D must be a multiple of 64)
+    FATTN_VEC_CASE( 64, GGML_TYPE_PLANAR3_0, GGML_TYPE_PLANAR3_0)
+    FATTN_VEC_CASE(128, GGML_TYPE_PLANAR3_0, GGML_TYPE_PLANAR3_0)
+    FATTN_VEC_CASE(256, GGML_TYPE_PLANAR3_0, GGML_TYPE_PLANAR3_0)
+    FATTN_VEC_CASE( 64, GGML_TYPE_PLANAR3_0, GGML_TYPE_F16)
+    FATTN_VEC_CASE(128, GGML_TYPE_PLANAR3_0, GGML_TYPE_F16)
+    FATTN_VEC_CASE(256, GGML_TYPE_PLANAR3_0, GGML_TYPE_F16)
+
+    FATTN_VEC_CASE( 64, GGML_TYPE_PLANAR4_0, GGML_TYPE_PLANAR4_0)
+    FATTN_VEC_CASE(128, GGML_TYPE_PLANAR4_0, GGML_TYPE_PLANAR4_0)
+    FATTN_VEC_CASE(256, GGML_TYPE_PLANAR4_0, GGML_TYPE_PLANAR4_0)
+    FATTN_VEC_CASE( 64, GGML_TYPE_PLANAR4_0, GGML_TYPE_F16)
+    FATTN_VEC_CASE(128, GGML_TYPE_PLANAR4_0, GGML_TYPE_F16)
+    FATTN_VEC_CASE(256, GGML_TYPE_PLANAR4_0, GGML_TYPE_F16)
+
+    FATTN_VEC_CASE( 64, GGML_TYPE_ISO3_0, GGML_TYPE_ISO3_0)
+    FATTN_VEC_CASE(128, GGML_TYPE_ISO3_0, GGML_TYPE_ISO3_0)
+    FATTN_VEC_CASE(256, GGML_TYPE_ISO3_0, GGML_TYPE_ISO3_0)
+    FATTN_VEC_CASE( 64, GGML_TYPE_ISO3_0, GGML_TYPE_F16)
+    FATTN_VEC_CASE(128, GGML_TYPE_ISO3_0, GGML_TYPE_F16)
+    FATTN_VEC_CASE(256, GGML_TYPE_ISO3_0, GGML_TYPE_F16)
+
+    FATTN_VEC_CASE( 64, GGML_TYPE_ISO4_0, GGML_TYPE_ISO4_0)
+    FATTN_VEC_CASE(128, GGML_TYPE_ISO4_0, GGML_TYPE_ISO4_0)
+    FATTN_VEC_CASE(256, GGML_TYPE_ISO4_0, GGML_TYPE_ISO4_0)
+    FATTN_VEC_CASE( 64, GGML_TYPE_ISO4_0, GGML_TYPE_F16)
+    FATTN_VEC_CASE(128, GGML_TYPE_ISO4_0, GGML_TYPE_F16)
+    FATTN_VEC_CASE(256, GGML_TYPE_ISO4_0, GGML_TYPE_F16)
+
+    // RotorQuant: 6-bit planar on both sides, and 6-bit K against an f16 V.
+    FATTN_VEC_CASE( 64, GGML_TYPE_PLANAR6_0, GGML_TYPE_PLANAR6_0)
+    FATTN_VEC_CASE(128, GGML_TYPE_PLANAR6_0, GGML_TYPE_PLANAR6_0)
+    FATTN_VEC_CASE(256, GGML_TYPE_PLANAR6_0, GGML_TYPE_PLANAR6_0)
+    FATTN_VEC_CASE( 64, GGML_TYPE_PLANAR6_0, GGML_TYPE_F16)
+    FATTN_VEC_CASE(128, GGML_TYPE_PLANAR6_0, GGML_TYPE_F16)
+    FATTN_VEC_CASE(256, GGML_TYPE_PLANAR6_0, GGML_TYPE_F16)
+
+    // RotorQuant: mixed-precision KV cache, K and V use different 3/4-bit types
+    FATTN_VEC_CASE( 64, GGML_TYPE_PLANAR3_0, GGML_TYPE_PLANAR4_0)
+    FATTN_VEC_CASE(128, GGML_TYPE_PLANAR3_0, GGML_TYPE_PLANAR4_0)
+    FATTN_VEC_CASE(256, GGML_TYPE_PLANAR3_0, GGML_TYPE_PLANAR4_0)
+    FATTN_VEC_CASE( 64, GGML_TYPE_PLANAR4_0, GGML_TYPE_PLANAR3_0)
+    FATTN_VEC_CASE(128, GGML_TYPE_PLANAR4_0, GGML_TYPE_PLANAR3_0)
+    FATTN_VEC_CASE(256, GGML_TYPE_PLANAR4_0, GGML_TYPE_PLANAR3_0)
+
+    // Mixed-precision KV cache: q8_0 K (essentially lossless) + 3/4-bit planar V.
+    FATTN_VEC_CASE( 64, GGML_TYPE_Q8_0, GGML_TYPE_PLANAR3_0)
+    FATTN_VEC_CASE(128, GGML_TYPE_Q8_0, GGML_TYPE_PLANAR3_0)
+    FATTN_VEC_CASE(256, GGML_TYPE_Q8_0, GGML_TYPE_PLANAR3_0)
+    FATTN_VEC_CASE( 64, GGML_TYPE_Q8_0, GGML_TYPE_PLANAR4_0)
+    FATTN_VEC_CASE(128, GGML_TYPE_Q8_0, GGML_TYPE_PLANAR4_0)
+    FATTN_VEC_CASE(256, GGML_TYPE_Q8_0, GGML_TYPE_PLANAR4_0)
+    FATTN_VEC_CASE( 64, GGML_TYPE_Q8_0, GGML_TYPE_PLANAR6_0)
+    FATTN_VEC_CASE(128, GGML_TYPE_Q8_0, GGML_TYPE_PLANAR6_0)
+    FATTN_VEC_CASE(256, GGML_TYPE_Q8_0, GGML_TYPE_PLANAR6_0)
 
     GGML_ABORT("fatal error");
 }
@@ -334,6 +395,38 @@ enum best_fattn_kernel {
     BEST_FATTN_KERNEL_MMA_F16  = 400,
 };
 
+// RotorQuant mixed-precision KV cache: K and V may use *different* quantization
+// types (e.g. planar4 K + planar3 V). Only the pairs that have a compiled vec
+// instance are accepted here - ggml_cuda_flash_attn_ext_vec() aborts on anything
+// else, so admitting an arbitrary pair would turn a graceful CPU fallback into a
+// hard failure.
+static bool ggml_cuda_rotorquant_mixed_kv(const ggml_type type_k, const ggml_type type_v) {
+    const bool k_planar34 = type_k == GGML_TYPE_PLANAR3_0 || type_k == GGML_TYPE_PLANAR4_0;
+    const bool v_planar34 = type_v == GGML_TYPE_PLANAR3_0 || type_v == GGML_TYPE_PLANAR4_0;
+    // 3/4-bit planar on both sides. PLANAR6 is deliberately not listed here: only its
+    // self pair and the K=f16 / K=q8_0 pairings have compiled vec instances.
+    if (k_planar34 && v_planar34) {
+        return true;
+    }
+    // q8_0 K + planar V: K keeps the stock q8_0 vec_dot (quality is essentially
+    // lossless) while V gets the 3/4/6-bit planar dequantizer. This is the
+    // recommended "K=f16/q8_0 + V=planar3" combination, so it must not degrade
+    // into a CPU fallback.
+    if (type_k == GGML_TYPE_Q8_0 &&
+        (v_planar34 || type_v == GGML_TYPE_PLANAR6_0)) {
+        return true;
+    }
+    // Plain q8_0 K + f16 V (and its mirror): the most common "quantized K" setup.
+    // The vec instances for these pairs exist upstream but are only registered in
+    // the GGML_CUDA_FA_ALL_QUANTS build; with ALL_QUANTS off they were missing, so
+    // q8_0 K silently degraded to a CPU fallback (best=0) during prompt processing.
+    if ((type_k == GGML_TYPE_Q8_0 && type_v == GGML_TYPE_F16) ||
+        (type_k == GGML_TYPE_F16  && type_v == GGML_TYPE_Q8_0)) {
+        return true;
+    }
+    return false;
+}
+
 static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const ggml_tensor * dst) {
 #ifndef FLASH_ATTN_AVAILABLE
     GGML_UNUSED(device); GGML_UNUSED(dst);
@@ -346,15 +439,30 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     const ggml_tensor * V     = dst->src[2];
     const ggml_tensor * mask  = dst->src[3];
 
-    // RotorQuant V-cache (PLANAR/ISO) quantizes the V head dim into fixed 128-element
-    // blocks. If the V head dim is not a multiple of 128 the quant blocks straddle head
+    // RotorQuant V-cache (PLANAR/ISO) quantizes the V head dim into fixed 64-element
+    // blocks. If the V head dim is not a multiple of 64 the quant blocks straddle head
     // boundaries, producing garbage output (and the CPU path overruns/segfaults). Reject
     // so FLASH_ATTN_EXT reports unsupported and the runtime falls back gracefully instead
-    // of silently corrupting attention. (head_dim 128 models e.g. Bonsai work correctly.)
+    // of silently corrupting attention. (head_dim 64/128/256 models all work.)
     {
         const bool rotorquant_v = (V->type == GGML_TYPE_PLANAR3_0 || V->type == GGML_TYPE_PLANAR4_0 ||
+                                   V->type == GGML_TYPE_PLANAR6_0 ||
                                    V->type == GGML_TYPE_ISO3_0    || V->type == GGML_TYPE_ISO4_0);
-        if (rotorquant_v && (V->ne[0] % 128 != 0)) {
+        if (rotorquant_v && (V->ne[0] % 64 != 0)) {
+            return BEST_FATTN_KERNEL_NONE;
+        }
+        // Same constraint for a quantized K cache: the 64-element blocks must not
+        // straddle head boundaries, and the vec kernel only has D == 64/128/256 instances.
+        const bool rotorquant_k = (K->type == GGML_TYPE_PLANAR3_0 || K->type == GGML_TYPE_PLANAR4_0 ||
+                                   K->type == GGML_TYPE_PLANAR6_0 ||
+                                   K->type == GGML_TYPE_ISO3_0    || K->type == GGML_TYPE_ISO4_0);
+        if (rotorquant_k && (K->ne[0] % 64 != 0 || (K->ne[0] != 64 && K->ne[0] != 128 && K->ne[0] != 256))) {
+            return BEST_FATTN_KERNEL_NONE;
+        }
+        // Mixed RotorQuant K/V types are allowed (4-bit K + 3-bit V) as long as the
+        // pair has a compiled vec instance.
+        if (rotorquant_k && rotorquant_v && V->type != K->type &&
+            !ggml_cuda_rotorquant_mixed_kv(K->type, V->type)) {
             return BEST_FATTN_KERNEL_NONE;
         }
     }
@@ -435,8 +543,22 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     if (K->type != V->type) {
         // Allow F16 K with RotorQuant V types (always compiled)
         const bool rotorquant_v = (V->type == GGML_TYPE_PLANAR3_0 || V->type == GGML_TYPE_PLANAR4_0 ||
+                                   V->type == GGML_TYPE_PLANAR6_0 ||
                                    V->type == GGML_TYPE_ISO3_0    || V->type == GGML_TYPE_ISO4_0);
-        if (!(rotorquant_v && (K->type == GGML_TYPE_F16 || K->type == GGML_TYPE_F32))) {
+        // ... and RotorQuant K with F16 V (always compiled)
+        const bool rotorquant_k = (K->type == GGML_TYPE_PLANAR3_0 || K->type == GGML_TYPE_PLANAR4_0 ||
+                                   K->type == GGML_TYPE_PLANAR6_0 ||
+                                   K->type == GGML_TYPE_ISO3_0    || K->type == GGML_TYPE_ISO4_0);
+        const bool ok = (rotorquant_v && (K->type == GGML_TYPE_F16 || K->type == GGML_TYPE_F32)) ||
+                        (rotorquant_k && (V->type == GGML_TYPE_F16 || V->type == GGML_TYPE_F32)) ||
+                        // quantized K + RotorQuant V (e.g. q8_0 K + planar3 V)
+                        (rotorquant_v && ggml_is_quantized(K->type) && ggml_cuda_rotorquant_mixed_kv(K->type, V->type)) ||
+                        // mixed RotorQuant K/V (e.g. planar4 K + planar3 V)
+                        (rotorquant_k && rotorquant_v && ggml_cuda_rotorquant_mixed_kv(K->type, V->type)) ||
+                        // plain q8_0 K + f16 V and its mirror (vec instances registered by default)
+                        (ggml_cuda_rotorquant_mixed_kv(K->type, V->type) &&
+                         (K->type == GGML_TYPE_Q8_0 || V->type == GGML_TYPE_Q8_0));
+        if (!ok) {
             return BEST_FATTN_KERNEL_NONE;
         }
     }
@@ -456,6 +578,13 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         case GGML_TYPE_Q8_0:
         case GGML_TYPE_BF16:
             break;
+        // RotorQuant K types are only implemented for the vector kernel.
+        case GGML_TYPE_PLANAR3_0:
+        case GGML_TYPE_PLANAR4_0:
+        case GGML_TYPE_PLANAR6_0:
+        case GGML_TYPE_ISO3_0:
+        case GGML_TYPE_ISO4_0:
+            break;
         default:
             return BEST_FATTN_KERNEL_NONE;
     }
@@ -467,6 +596,23 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     // For small batch sizes the vector kernel may be preferable over the kernels optimized for large batch sizes:
     // 192 satisfies % 64 == 0 but has no vec instance (DKQ != DV); force it onto the MMA path.
     const bool can_use_vector_kernel = Q->ne[0] <= 256 && Q->ne[0] % 64 == 0 && Q->ne[0] != 192 && K->ne[1] % FATTN_KQ_STRIDE == 0;
+
+    // RotorQuant K has no tile/MMA implementation: the vector kernel is the only option.
+    // The same holds for a quantized K paired with a RotorQuant V (e.g. q8_0 K + planar3 V),
+    // and for q8_0/f16 mixed KV: only the vec kernel has an instance for those mixed pairs.
+    const bool rotorquant_v_mixed = ((V->type == GGML_TYPE_PLANAR3_0 || V->type == GGML_TYPE_PLANAR4_0 ||
+                                      V->type == GGML_TYPE_PLANAR6_0 ||
+                                      V->type == GGML_TYPE_ISO3_0    || V->type == GGML_TYPE_ISO4_0) &&
+                                     ggml_is_quantized(K->type) && K->type != V->type)
+                                    ||
+                                    (K->type != V->type &&
+                                     (K->type == GGML_TYPE_Q8_0 || V->type == GGML_TYPE_Q8_0) &&
+                                     ggml_cuda_rotorquant_mixed_kv(K->type, V->type));
+    if (K->type == GGML_TYPE_PLANAR3_0 || K->type == GGML_TYPE_PLANAR4_0 ||
+        K->type == GGML_TYPE_PLANAR6_0 ||
+        K->type == GGML_TYPE_ISO3_0    || K->type == GGML_TYPE_ISO4_0 || rotorquant_v_mixed) {
+        return can_use_vector_kernel ? BEST_FATTN_KERNEL_VEC : BEST_FATTN_KERNEL_NONE;
+    }
 
     // If Turing tensor cores are available, use them:
     if (turing_mma_available(cc) && Q->ne[0] != 40 && Q->ne[0] != 72) {
@@ -578,7 +724,16 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
 
 void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_set_device(ctx.device);
-    switch (ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst)) {
+    const best_fattn_kernel bk_dbg = ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst);
+    if (getenv("FADBG")) {
+        fprintf(stderr, "[FADBG] Ktype=%s K.ne=[%lld,%lld,%lld] nb=[%lld,%lld,%lld] Vtype=%s Q.ne0=%lld ne1=%lld best=%d\n",
+                ggml_type_name(dst->src[1]->type),
+                (long long) dst->src[1]->ne[0], (long long) dst->src[1]->ne[1], (long long) dst->src[1]->ne[2],
+                (long long) dst->src[1]->nb[1], (long long) dst->src[1]->nb[2], (long long) dst->src[1]->nb[3],
+                ggml_type_name(dst->src[2]->type),
+                (long long) dst->src[0]->ne[0], (long long) dst->src[0]->ne[1], (int) bk_dbg);
+    }
+    switch (bk_dbg) {
         case BEST_FATTN_KERNEL_NONE:
             GGML_ABORT("fatal error");
         case BEST_FATTN_KERNEL_TILE:
@@ -597,5 +752,13 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
 }
 
 bool ggml_cuda_flash_attn_ext_supported(int device, const ggml_tensor * dst) {
-    return ggml_cuda_get_best_fattn_kernel(device, dst) != BEST_FATTN_KERNEL_NONE;
+    const best_fattn_kernel bk = ggml_cuda_get_best_fattn_kernel(device, dst);
+    if (getenv("FADBG")) {
+        fprintf(stderr, "[FADBG] Ktype=%s K.ne0=%lld K.ne1=%lld Vtype=%s V.ne0=%lld Q.ne0=%lld ne1=%lld mask=%p best=%d\n",
+                ggml_type_name(dst->src[1]->type), (long long) dst->src[1]->ne[0], (long long) dst->src[1]->ne[1],
+                ggml_type_name(dst->src[2]->type), (long long) dst->src[2]->ne[0],
+                (long long) dst->src[0]->ne[0], (long long) dst->src[0]->ne[1],
+                (void *) dst->src[3], (int) bk);
+    }
+    return bk != BEST_FATTN_KERNEL_NONE;
 }

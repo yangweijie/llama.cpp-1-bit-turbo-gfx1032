@@ -769,6 +769,8 @@ to_fp16_cuda_t ggml_get_to_fp16_cuda(ggml_type type) {
             return dequantize_block_cont_cuda<QK_PLANAR3, QR_PLANAR3, dequantize_planar3_0>;
         case GGML_TYPE_PLANAR4_0:
             return dequantize_block_cont_cuda<QK_PLANAR4, QR_PLANAR4, dequantize_planar4_0>;
+        case GGML_TYPE_PLANAR6_0:
+            return dequantize_block_cont_cuda<QK_PLANAR6, QR_PLANAR6, dequantize_planar6_0>;
         case GGML_TYPE_ISO3_0:
             return dequantize_block_cont_cuda<QK_ISO3, QR_ISO3, dequantize_iso3_0>;
         case GGML_TYPE_ISO4_0:
@@ -839,6 +841,8 @@ to_fp32_cuda_t ggml_get_to_fp32_cuda(ggml_type type) {
             return dequantize_block_cont_cuda<QK_PLANAR3, QR_PLANAR3, dequantize_planar3_0>;
         case GGML_TYPE_PLANAR4_0:
             return dequantize_block_cont_cuda<QK_PLANAR4, QR_PLANAR4, dequantize_planar4_0>;
+        case GGML_TYPE_PLANAR6_0:
+            return dequantize_block_cont_cuda<QK_PLANAR6, QR_PLANAR6, dequantize_planar6_0>;
         case GGML_TYPE_ISO3_0:
             return dequantize_block_cont_cuda<QK_ISO3, QR_ISO3, dequantize_iso3_0>;
         case GGML_TYPE_ISO4_0:
@@ -908,6 +912,8 @@ to_fp16_nc_cuda_t ggml_get_to_fp16_nc_cuda(ggml_type type) {
             return dequantize_block_cuda<QK_PLANAR3, QR_PLANAR3, dequantize_planar3_0>;
         case GGML_TYPE_PLANAR4_0:
             return dequantize_block_cuda<QK_PLANAR4, QR_PLANAR4, dequantize_planar4_0>;
+        case GGML_TYPE_PLANAR6_0:
+            return dequantize_block_cuda<QK_PLANAR6, QR_PLANAR6, dequantize_planar6_0>;
         case GGML_TYPE_ISO3_0:
             return dequantize_block_cuda<QK_ISO3, QR_ISO3, dequantize_iso3_0>;
         case GGML_TYPE_ISO4_0:
@@ -941,6 +947,8 @@ to_bf16_nc_cuda_t ggml_get_to_bf16_nc_cuda(ggml_type type) {
             return dequantize_block_cuda<QK_PLANAR3, QR_PLANAR3, dequantize_planar3_0>;
         case GGML_TYPE_PLANAR4_0:
             return dequantize_block_cuda<QK_PLANAR4, QR_PLANAR4, dequantize_planar4_0>;
+        case GGML_TYPE_PLANAR6_0:
+            return dequantize_block_cuda<QK_PLANAR6, QR_PLANAR6, dequantize_planar6_0>;
         case GGML_TYPE_ISO3_0:
             return dequantize_block_cuda<QK_ISO3, QR_ISO3, dequantize_iso3_0>;
         case GGML_TYPE_ISO4_0:
@@ -974,6 +982,8 @@ to_fp32_nc_cuda_t ggml_get_to_fp32_nc_cuda(ggml_type type) {
             return dequantize_block_cuda<QK_PLANAR3, QR_PLANAR3, dequantize_planar3_0>;
         case GGML_TYPE_PLANAR4_0:
             return dequantize_block_cuda<QK_PLANAR4, QR_PLANAR4, dequantize_planar4_0>;
+        case GGML_TYPE_PLANAR6_0:
+            return dequantize_block_cuda<QK_PLANAR6, QR_PLANAR6, dequantize_planar6_0>;
         case GGML_TYPE_ISO3_0:
             return dequantize_block_cuda<QK_ISO3, QR_ISO3, dequantize_iso3_0>;
         case GGML_TYPE_ISO4_0:

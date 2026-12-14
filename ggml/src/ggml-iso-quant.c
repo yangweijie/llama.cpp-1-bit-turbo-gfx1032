@@ -20,7 +20,9 @@
 #include <float.h>
 #include <stdlib.h>
 
-// Centroid table: same as PlanarQuant 3-bit (uniform 4-level on [0,1])
+// Centroid table: same as PlanarQuant 3-bit (Lloyd-Max uniform 4-level, see
+// ggml-planar-quant.c). The GPU KV-cache path rotates K by a block Hadamard
+// before quantizing so that this uniform table is the matching choice.
 static const float ISO3_MAG_CENTROIDS[4] = { 0.125f, 0.375f, 0.625f, 0.875f };
 
 static inline int iso3_mag_index(float abs_norm) {

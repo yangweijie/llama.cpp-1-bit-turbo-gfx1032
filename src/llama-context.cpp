@@ -11,6 +11,7 @@
 
 #include <cinttypes>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -3041,6 +3042,84 @@ llama_context * llama_init_from_model(
             if (model->hparams.n_embd_head_v(il) % blck_size != 0) {
                 LLAMA_LOG_ERROR("%s: V cache type %s with block size %u does not divide n_embd_head_v=%u\n",
                     __func__, ggml_type_name(params.type_v), blck_size, model->hparams.n_embd_head_v(il));
+                return nullptr;
+            }
+        }
+    }
+
+    // RotorQuant cache types (planar3/planar4/planar6/iso3/iso4) are V-only: as a K cache they are
+    // numerically useless even when the coding itself is correct. The stored blocks match the
+    // reference exactly (checked against the [KS]/[KTD] dumps: the dequantized planar6 block equals
+    // a host-side re-quantization of the pre-quantization K source to ~1e-4 relative), so what is
+    // left is pure quantizer resolution: a 6-bit per-block absmax quantizer costs ~2% relative error
+    // on the rotated K, and after the Q.K dot that becomes a few tenths of absolute logit error.
+    // Measured on Qwen2.5-0.5B f16, 32 chunks, -fa on, V=f16:
+    //   f16 K 75.36 | q8_0 K 76.44 | planar6 K 110.72 | planar4 K 248.66 | planar3 K 1088.92
+    // so 6 bits is still too coarse for K, and every lower RotorQuant width is unusable. Reject the
+    // combination up front with an actionable message instead of running with silently bad output.
+    // LLAMA_KV_ROTORQUANT_K_ALLOW=1 re-enables it (degraded) for experiments.
+    {
+        const ggml_type tk = params.type_k;
+        const bool tk_rotorquant = tk == GGML_TYPE_PLANAR3_0 || tk == GGML_TYPE_PLANAR4_0 ||
+                                   tk == GGML_TYPE_PLANAR6_0 || tk == GGML_TYPE_ISO3_0   ||
+                                   tk == GGML_TYPE_ISO4_0;
+
+        const char * allow_env = getenv("LLAMA_KV_ROTORQUANT_K_ALLOW");
+        const bool     allow     = allow_env != nullptr && atoi(allow_env) != 0;
+
+        if (tk_rotorquant && !allow) {
+            LLAMA_LOG_ERROR("%s: %s is not usable as a K cache type (RotorQuant is V-only: at 6 bits "
+                    "the K error alone raises PPL from 75.4 to 110.7 on a f16 reference, and 4/3 bits "
+                    "are far worse)\n", __func__, ggml_type_name(tk));
+            LLAMA_LOG_ERROR("%s: keep K at f16/f32/q8_0 and quantize V instead, e.g. -ctk q8_0 -ctv %s; "
+                    "set LLAMA_KV_ROTORQUANT_K_ALLOW=1 to override anyway\n", __func__, ggml_type_name(tk));
+            return nullptr;
+        }
+    }
+
+    // Validate the K/V pair against the flash-attention instances that are actually compiled (see
+    // GGML_CUDA_FATTN_VEC_CASES in ggml-cuda/fattn.cu). An unlisted pair has no backend that
+    // supports the FA op, which used to abort deep inside ggml-backend with
+    // GGML_ASSERT(*cur_backend_id != -1) (followed by an access violation); report it here instead.
+    // RotorQuant is V-only (the K guard above rejects it unless explicitly overridden), so the
+    // reachable combinations are:
+    //   f16|f32 K  + any planar*/iso* V
+    //   q8_0   K  + planar3|planar4|planar6 V
+    // and, with LLAMA_KV_ROTORQUANT_K_ALLOW=1, the RotorQuant self pairs, the 3/4-bit planar cross
+    // pairs (planar3/planar4 and planar4/planar3) and RotorQuant K + f16|f32 V.
+    if (params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_DISABLED) {
+        const ggml_type tk = params.type_k;
+        const ggml_type tv = params.type_v;
+
+        const auto is_rotorquant = [](ggml_type t) {
+            return t == GGML_TYPE_PLANAR3_0 || t == GGML_TYPE_PLANAR4_0 || t == GGML_TYPE_PLANAR6_0 ||
+                   t == GGML_TYPE_ISO3_0    || t == GGML_TYPE_ISO4_0;
+        };
+        const auto is_planar34 = [](ggml_type t) {
+            return t == GGML_TYPE_PLANAR3_0 || t == GGML_TYPE_PLANAR4_0;
+        };
+        const auto is_plain_kv = [](ggml_type t) {
+            return t == GGML_TYPE_F16 || t == GGML_TYPE_F32;
+        };
+
+        const bool tk_rq = is_rotorquant(tk);
+        const bool tv_rq = is_rotorquant(tv);
+
+        if (tk_rq || tv_rq) {
+            bool supported = false;
+            if (!tk_rq) {
+                supported = is_plain_kv(tk) ||
+                            (tk == GGML_TYPE_Q8_0 && (is_planar34(tv) || tv == GGML_TYPE_PLANAR6_0));
+            } else {
+                supported = is_plain_kv(tv) || (tv == tk) || (is_planar34(tk) && is_planar34(tv));
+            }
+
+            if (!supported) {
+                LLAMA_LOG_ERROR("%s: unsupported K/V cache type combination: %s/%s "
+                        "(no flash-attention kernel is compiled for it)\n",
+                        __func__, ggml_type_name(tk), ggml_type_name(tv));
+                LLAMA_LOG_ERROR("%s: supported RotorQuant pairs: f16|f32 K + any planar*/iso* V, "
+                        "q8_0 K + planar3|planar4|planar6 V, planar3/planar4 cross pairs\n", __func__);
                 return nullptr;
             }
         }

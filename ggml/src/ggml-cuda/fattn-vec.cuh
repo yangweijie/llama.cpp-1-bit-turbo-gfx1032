@@ -74,8 +74,12 @@ static __global__ void flash_attn_ext_vec(
     constexpr int nthreads_V_q  = (D/4 < 32 ? D/4 : 32);
 #endif // GGML_USE_HIP
 
+    constexpr bool K_is_rotorquant = type_K == GGML_TYPE_PLANAR3_0 || type_K == GGML_TYPE_PLANAR4_0 ||
+                                     type_K == GGML_TYPE_PLANAR6_0 ||
+                                     type_K == GGML_TYPE_ISO3_0    || type_K == GGML_TYPE_ISO4_0;
+
     constexpr int nthreads    = ggml_cuda_fattn_vec_get_nthreads_device();
-    constexpr int nthreads_KQ = (type_K == GGML_TYPE_F16 || type_K == GGML_TYPE_BF16) ? 128 / cpy_nb : nthreads_KQ_q;
+    constexpr int nthreads_KQ = (type_K == GGML_TYPE_F16 || type_K == GGML_TYPE_BF16 || K_is_rotorquant) ? 128 / cpy_nb : nthreads_KQ_q;
     constexpr int nthreads_V  = (type_V == GGML_TYPE_F16 || type_V == GGML_TYPE_BF16) ? 128 / cpy_nb : nthreads_V_q;
 
     static_assert(WARP_SIZE % nthreads_KQ == 0, "bad nthreads_K");
@@ -85,7 +89,7 @@ static __global__ void flash_attn_ext_vec(
     constexpr int V_cols_per_iter   = WARP_SIZE / nthreads_V;
 
     constexpr vec_dot_KQ_t vec_dot_KQ = get_vec_dot_KQ<type_K, D, nthreads_KQ>();
-    constexpr bool Q_q8_1 = type_K != GGML_TYPE_F16 && type_K != GGML_TYPE_BF16;
+    constexpr bool Q_q8_1 = type_K != GGML_TYPE_F16 && type_K != GGML_TYPE_BF16 && !K_is_rotorquant;
 #ifdef V_DOT2_F32_F16_AVAILABLE
     constexpr dequantize_V_t dequantize_V = get_dequantize_V<type_V, half,  V_rows_per_thread>();
 #else
@@ -234,6 +238,83 @@ static __global__ void flash_attn_ext_vec(
             }
         }
 #endif // V_DOT2_F32_F16_AVAILABLE
+    }
+
+    // RotorQuant 3-bit K is NOT rotated inside the block quantizer anymore: the KV
+    // cache path already rotates Q/K/V with the orthonormal Walsh-Hadamard matrix in
+    // llama-graph (attn_rot_k/attn_rot_v -> self_k_rot/self_v_rot), so both the stored
+    // K and the incoming Q are already in the Hadamard domain and dot(H q, H k) == dot(q, k)
+    // holds as-is. Keeping the in-kernel rotation (plus the 1/64 scaling) would apply the
+    // transform a second time and desync the graph-side inverse rotation for V.
+    constexpr bool K_needs_rot = false;
+    if constexpr (K_needs_rot) {
+        // Q_reg[j] holds (D/2)/nthreads_KQ half2 slots per lane, i.e. 8 f32 elements per
+        // lane for cpy_ne == 4. ROTORQUANT_ROT_BLK is 64, so one rotated block is covered
+        // by 8 consecutive lanes and one 8-element group inside each lane.
+        constexpr int ROT_BLK      = 64;                  // must match ROTORQUANT_ROT_BLK
+        constexpr int Q_h2_per_lane = (D/2)/nthreads_KQ;
+        constexpr int Q_lanes_per_blk = ROT_BLK / 8;      // 8 lanes per rotated block
+        constexpr int Q_lanes_log2    = (Q_lanes_per_blk == 8) ? 3 : ((Q_lanes_per_blk == 4) ? 2
+                                      : ((Q_lanes_per_blk == 2) ? 1 : 0));
+        constexpr int ROT_REPS = 1;
+        static_assert(Q_h2_per_lane % 4 == 0, "RotorQuant rotation needs a multiple of 32 elements per lane");
+        const int lane_in_group = nthreads_KQ == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads_KQ;
+        const int lane_in_blk   = (lane_in_group % Q_lanes_per_blk);
+        for (int rep = 0; rep < ROT_REPS; ++rep)
+#pragma unroll
+        for (int j = 0; j < ncols; ++j) {
+#pragma unroll
+            for (int g = 0; g < Q_h2_per_lane/4; ++g) {
+                float v[8];
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+#ifdef V_DOT2_F32_F16_AVAILABLE
+                    const float2 f = __half22float2(Q_reg[j][4*g + k]);
+#else
+                    const float2 f = Q_reg[j][4*g + k];
+#endif
+                    v[2*k + 0] = f.x;
+                    v[2*k + 1] = f.y;
+                }
+                const float sc = 0.015625f; // 1/64: compensates the unnormalized W on the K side
+#pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    v[k] *= sc;
+                }
+                // Stages inside one lane: element distance < 8.
+#pragma unroll
+                for (int h = 1; h < 8; h <<= 1) {
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        if ((i & h) == 0) {
+                            const float a  = v[i];
+                            const float bb = v[i + h];
+                            v[i]     = a + bb;
+                            v[i + h] = a - bb;
+                        }
+                    }
+                }
+                // Stages across the lanes holding this block: element distance 8 * 2^t.
+#pragma unroll
+                for (int t = 0; t < Q_lanes_log2; ++t) {
+                    const int  xm = 1 << t;
+                    const bool hi = (lane_in_blk & xm) != 0;
+#pragma unroll
+                    for (int k = 0; k < 8; ++k) {
+                        const float o = __shfl_xor_sync(0xffffffff, v[k], xm, nthreads_KQ);
+                        v[k] = hi ? (o - v[k]) : (v[k] + o);
+                    }
+                }
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+#ifdef V_DOT2_F32_F16_AVAILABLE
+                    Q_reg[j][4*g + k] = make_half2(v[2*k + 0], v[2*k + 1]);
+#else
+                    Q_reg[j][4*g + k] = make_float2(v[2*k + 0], v[2*k + 1]);
+#endif
+                }
+            }
+        }
     }
 
     const int k_VKQ_max = KV_max ? KV_max[sequence*gridDim.x + blockIdx.x] : ne11;
@@ -615,3 +696,45 @@ extern DECL_FATTN_VEC_CASE(256, GGML_TYPE_F16, GGML_TYPE_ISO3_0);
 extern DECL_FATTN_VEC_CASE( 64, GGML_TYPE_F16, GGML_TYPE_ISO4_0);
 extern DECL_FATTN_VEC_CASE(128, GGML_TYPE_F16, GGML_TYPE_ISO4_0);
 extern DECL_FATTN_VEC_CASE(256, GGML_TYPE_F16, GGML_TYPE_ISO4_0);
+
+// RotorQuant: PlanarQuant 6-bit K (QK=64, 6-bit indices packed 4-per-3-bytes)
+extern DECL_FATTN_VEC_CASE( 64, GGML_TYPE_F16, GGML_TYPE_PLANAR6_0);
+extern DECL_FATTN_VEC_CASE(128, GGML_TYPE_F16, GGML_TYPE_PLANAR6_0);
+extern DECL_FATTN_VEC_CASE(256, GGML_TYPE_F16, GGML_TYPE_PLANAR6_0);
+
+// RotorQuant: quantized K (PlanarQuant/IsoQuant). The K head dim is split into
+// fixed 64-element blocks, so D must be a multiple of 64 (64/128/256 are instantiated).
+extern DECL_FATTN_VEC_CASE( 64, GGML_TYPE_PLANAR3_0, GGML_TYPE_PLANAR3_0);
+extern DECL_FATTN_VEC_CASE(128, GGML_TYPE_PLANAR3_0, GGML_TYPE_PLANAR3_0);
+extern DECL_FATTN_VEC_CASE(256, GGML_TYPE_PLANAR3_0, GGML_TYPE_PLANAR3_0);
+extern DECL_FATTN_VEC_CASE( 64, GGML_TYPE_PLANAR3_0, GGML_TYPE_F16);
+extern DECL_FATTN_VEC_CASE(128, GGML_TYPE_PLANAR3_0, GGML_TYPE_F16);
+extern DECL_FATTN_VEC_CASE(256, GGML_TYPE_PLANAR3_0, GGML_TYPE_F16);
+
+extern DECL_FATTN_VEC_CASE( 64, GGML_TYPE_PLANAR4_0, GGML_TYPE_PLANAR4_0);
+extern DECL_FATTN_VEC_CASE(128, GGML_TYPE_PLANAR4_0, GGML_TYPE_PLANAR4_0);
+extern DECL_FATTN_VEC_CASE(256, GGML_TYPE_PLANAR4_0, GGML_TYPE_PLANAR4_0);
+extern DECL_FATTN_VEC_CASE( 64, GGML_TYPE_PLANAR4_0, GGML_TYPE_F16);
+extern DECL_FATTN_VEC_CASE(128, GGML_TYPE_PLANAR4_0, GGML_TYPE_F16);
+extern DECL_FATTN_VEC_CASE(256, GGML_TYPE_PLANAR4_0, GGML_TYPE_F16);
+
+extern DECL_FATTN_VEC_CASE( 64, GGML_TYPE_ISO3_0, GGML_TYPE_ISO3_0);
+extern DECL_FATTN_VEC_CASE(128, GGML_TYPE_ISO3_0, GGML_TYPE_ISO3_0);
+extern DECL_FATTN_VEC_CASE(256, GGML_TYPE_ISO3_0, GGML_TYPE_ISO3_0);
+extern DECL_FATTN_VEC_CASE( 64, GGML_TYPE_ISO3_0, GGML_TYPE_F16);
+extern DECL_FATTN_VEC_CASE(128, GGML_TYPE_ISO3_0, GGML_TYPE_F16);
+extern DECL_FATTN_VEC_CASE(256, GGML_TYPE_ISO3_0, GGML_TYPE_F16);
+
+extern DECL_FATTN_VEC_CASE( 64, GGML_TYPE_ISO4_0, GGML_TYPE_ISO4_0);
+extern DECL_FATTN_VEC_CASE(128, GGML_TYPE_ISO4_0, GGML_TYPE_ISO4_0);
+extern DECL_FATTN_VEC_CASE(256, GGML_TYPE_ISO4_0, GGML_TYPE_ISO4_0);
+extern DECL_FATTN_VEC_CASE( 64, GGML_TYPE_ISO4_0, GGML_TYPE_F16);
+extern DECL_FATTN_VEC_CASE(128, GGML_TYPE_ISO4_0, GGML_TYPE_F16);
+extern DECL_FATTN_VEC_CASE(256, GGML_TYPE_ISO4_0, GGML_TYPE_F16);
+
+extern DECL_FATTN_VEC_CASE( 64, GGML_TYPE_PLANAR6_0, GGML_TYPE_PLANAR6_0);
+extern DECL_FATTN_VEC_CASE(128, GGML_TYPE_PLANAR6_0, GGML_TYPE_PLANAR6_0);
+extern DECL_FATTN_VEC_CASE(256, GGML_TYPE_PLANAR6_0, GGML_TYPE_PLANAR6_0);
+extern DECL_FATTN_VEC_CASE( 64, GGML_TYPE_PLANAR6_0, GGML_TYPE_F16);
+extern DECL_FATTN_VEC_CASE(128, GGML_TYPE_PLANAR6_0, GGML_TYPE_F16);
+extern DECL_FATTN_VEC_CASE(256, GGML_TYPE_PLANAR6_0, GGML_TYPE_F16);

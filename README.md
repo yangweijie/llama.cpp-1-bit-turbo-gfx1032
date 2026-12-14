@@ -38,9 +38,181 @@ Geometric-rotation-based KV cache quantization ported from the [RotorQuant paper
 | `GGML_TYPE_PLANAR4_0` (45) | PlanarQuant | 4-bit | 2D Givens |
 | `GGML_TYPE_ISO3_0` (46) | IsoQuant | 3-bit | Hadamard/Isometric |
 | `GGML_TYPE_ISO4_0` (47) | IsoQuant | 4-bit | Hadamard/Isometric |
+| `GGML_TYPE_PLANAR6_0` (49) | PlanarQuant | 6-bit (6.5 bpe) | 2D Givens |
 
 - CPU quantize/dequantize, CUDA/HIP dispatch, Flash Attention V-dequant path
 - Data-oblivious (no calibration needed)
+
+#### Mixed KV cache (K and V use different types)
+
+`-ctk` and `-ctv` may differ freely on the Flash Attention path. RotorQuant KV keeps
+K at a near-lossless precision and spends the aggressive quantization on V, which is
+where the VRAM savings come from:
+
+```bash
+# recommended: lossless-ish K, aggressively compressed V
+llama-cli -m model.gguf -ngl 99 -fa on -ctk q8_0 -ctv planar3
+```
+
+Supported mixed pairs (all resolved to the Flash Attention **vec** kernel; K head dim
+must be 64/128/256):
+
+| K type | V type | Notes |
+|--------|--------|-------|
+| `f16` / `f32` | `planar3`, `planar4`, `planar6`, `iso3`, `iso4` | supported — K preserved, V compressed |
+| `q8_0` | `planar3`, `planar4`, `planar6` | supported — K essentially lossless |
+| `q8_0` | `f16` (and `f16` K + `q8_0` V) | plain quantized K, vec path always registered |
+| `planar3` / `planar4` | `planar3` / `planar4` cross pairs, `f16` | kernel exists, but **rejected by default** (K-side RotorQuant) |
+| `planar6` | `planar6`, `f16` / `f32` | kernel exists, but **rejected by default** (K-side RotorQuant) |
+
+RotorQuant is a **V-only** quantizer here. `llama_init_from_model()` refuses any
+RotorQuant type as the K cache with
+
+```
+planar6 is not usable as a K cache type (RotorQuant is V-only: ...)
+keep K at f16/f32/q8_0 and quantize V instead, e.g. -ctk q8_0 -ctv planar6
+```
+
+because the quality loss is not a kernel or layout bug: the stored blocks are
+bit-reproducible (dequantizing the stored block reproduces a host-side re-quantization of
+the pre-quantization K source to ~1e-4 relative), yet 6-bit K alone already costs +42 PPL
+on a 0.5B model, and 4-/3-bit K are unusable. Set
+`LLAMA_KV_ROTORQUANT_K_ALLOW=1` to run those pairs anyway (degraded, for experiments).
+
+Pairs that have a *kernel* but no compiled instance — e.g. `q8_0` K + `iso3` V — are
+rejected with `unsupported K/V cache type combination: q8_0/iso3 (no flash-attention
+kernel is compiled for it)` instead of aborting deep inside ggml-backend. A hard
+`llama_params_fit` error also stops `common_init_result` now, instead of continuing with
+half-fitted parameters. Previously either case ended in
+`GGML_ASSERT(*cur_backend_id != -1)` followed by an access violation.
+
+Block size change (breaking for anything that hardcoded the old layout):
+`QK_PLANAR3`, `QK_PLANAR4`, `QK_ISO3` and `QK_ISO4` were reduced from 128 to 64
+elements per block in the same change that added `QK_PLANAR6 = 64`, so all five
+RotorQuant types now share one 64-element block (and their `qs`/`signs` arrays and
+`ggml_half` scale/norm header layout changed accordingly). KV caches are runtime-only
+and are never serialized into GGUF, so no model file needs re-conversion, but the bit
+layout of these four types is *not* compatible with builds from before this change, and
+their measured PPL/perf differ from earlier numbers.
+
+Implementation notes:
+
+- `GGML_CUDA_FA_ALL_QUANTS` is **off** by default in this fork, so every accepted
+  mixed pair needs its own `fattn-vec-instance-*` translation unit registered in both
+  `ggml/src/ggml-cuda/CMakeLists.txt` and `ggml/src/ggml-hip/CMakeLists.txt`, a
+  `FATTN_VEC_CASE` in `ggml_cuda_flash_attn_ext_vec()`, an admission branch in
+  `ggml_cuda_get_best_fattn_kernel()` and a vec-only dispatch
+  (`rotorquant_v_mixed`). A pair that passes the admission check without a compiled
+  instance aborts at `GGML_ABORT("fatal error")` instead of falling back.
+- Debug a suspected silent CPU fallback with `FADBG=1`: every FA call prints
+  `Ktype=... Vtype=... best=<id>` where `100` = vec (GPU), `200` = tile,
+  `0` = no kernel (CPU fallback).
+- Other diagnostics, all off unless the variable is set and all read through `getenv()`
+  on the CPU side (no extra kernel argument, no extra allocation, no extra sync on the
+  default path): `KVDUMP` / `KVDUMP_AT` dump the K/V tensors handed to FA,
+  `KVTD` / `KVTD_AT` dump the *dequantized* K plus the Q that FA actually consumes,
+  `KVRAW` / `KVRAW_AT` dump pre-rotation K for per-channel statistics, `KSRC` dumps the
+  source of `SET_ROWS` before quantization. They are kept because they are what localised
+  the mixed-KV dispatch bug and proved the quantize/dequantize path bit-exact; delete the
+  `[KR]`/`[KTD]`/`[QTD]`/`[KVDUMP]`/`[KS]` blocks in
+  `ggml/src/ggml-cuda/ggml-cuda.cu` if a lean upstream diff is wanted.
+
+`PLANAR6_0` block layout: 64 elements in 52 bytes — `ggml_half norm`,
+`ggml_half rnorm` and `qs[48]`, i.e. four 6-bit codes packed little-endian into
+three bytes (`q0 | q1<<6 | q2<<12 | q3<<18`) with
+`x ≈ (q - 31.5) * norm / 31.5`. Adding a further RotorQuant type means touching, in
+order: `ggml.h` (enum, bump `GGML_TYPE_COUNT`), `ggml-common.h` (block + `QK_`/`QR_`
+constants), `ggml-planar-quant.{h,c}` (CPU reference), `ggml.c` (type traits +
+`ggml_quantize_chunk`), `ggml-quants.c` (data validation), CUDA/HIP
+`dequantize.cuh`, `cpy-utils.cuh`, `set-rows.cu`, `convert.cu`, `ggml-cuda.cu`
+(KV dump + `SET_ROWS`), `fattn-common.cuh` (`rotorquant_deq_pair`, KQ vec dot, V
+dequant), `fattn-vec.cuh`, `fattn.cu` (admission + dispatch), the
+`template-instances/` + both `CMakeLists.txt`, `ggml-cpu/ops.cpp` switch lists,
+`common/arg.cpp` (`kv_cache_types`) and `tools/llama-bench/llama-bench.cpp`
+(`planar6` shorthand).
+
+#### Measured: Qwen2.5-0.5B (f16 weights), RX 6600M / gfx1032, ROCm
+
+Perplexity, 32 chunks × `n_ctx=256` on the repo's own Markdown corpus:
+
+| K / V | PPL | Δ vs f16/f16 |
+|-------|-----|--------------|
+| `f16 / f16` | 75.36 | — |
+| `f16 / planar6` | 75.33 | −0.03 |
+| `f16 / planar4` | 75.94 | +0.58 |
+| `f16 / planar3` | 76.32 | +0.96 |
+| `q8_0 / planar6` | 76.30 | +0.94 |
+| `q8_0 / f16` | 76.44 | +1.08 |
+| `q8_0 / planar4` | 77.47 | +2.11 |
+| `q8_0 / planar3` | 78.48 | +3.12 |
+| `planar6 / planar6` | 116.37 | +41.0 |
+| `planar6 / f16` † | 117.34 | +42.0 |
+| `planar4 / f16` † | 367.88 | +292 |
+| `planar3 / f16` † | 986.13 | +911 |
+
+† needs `LLAMA_KV_ROTORQUANT_K_ALLOW=1`; rejected by default.
+
+PPL is flat within noise for `f16 / planar6`, so V-side 6-bit is effectively lossless;
+`q8_0 / planar6` is the best of the new q8_0-K row. Any RotorQuant type on **K** falls
+off a cliff, and the cliff is steep: 6-bit → 4-bit → 3-bit costs +41 → +292 → +911 PPL.
+The K-side error is amplified because K participates in the QK dot product before the
+rotation is undone, which is why K must stay at `f16`/`q8_0`.
+
+Rotation ablation (`LLAMA_ATTN_ROT_DISABLE=1` turns the in-graph Walsh-Hadamard
+rotation off; same corpus and settings, so only the rotation differs):
+
+| K / V | rotation on (default) | rotation off | effect of rotating |
+|-------|----------------------|--------------|--------------------|
+| `f16 / planar6` | 75.33 | 75.56 | −0.2 |
+| `f16 / planar4` | 75.94 | 79.97 | −4.0 |
+| `f16 / planar3` | 76.32 | 111.47 | −35.1 |
+| `q8_0 / planar3` | 78.48 | 115.34 | −36.9 |
+| `planar6 / f16` † | 117.34 | 110.72 | +6.6 |
+| `planar4 / f16` † | 367.88 | 248.66 | +119 |
+| `planar3 / f16` † | 986.13 | 1088.92 | −103 |
+
+Two conclusions: (1) the rotation is what makes a 3-bit V cache usable at all — without
+it `planar3` V goes from +0.96 to +36 PPL, and no amount of bit-width tweaking recovers
+that, so keep rotation on; (2) the K-side failure is **not** a rotation bug — disabling
+the rotation does not rescue any RotorQuant K configuration (it merely trades one broken
+number for another), which is the second independent reason the types are V-only.
+
+`llama-bench -p 512 -n 128 -r 3` (t/s):
+
+| K / V | pp512 | tg128 |
+|-------|-------|-------|
+| `f16 / f16` | 7677.90 | 124.19 |
+| `f16 / planar4` | 7475.46 | 119.79 |
+| `f16 / planar6` | 7412.42 | 118.84 |
+| `f16 / planar3` | 7353.71 | 110.55 |
+| `q8_0 / planar3` | 5048.70 | 107.33 |
+| `q8_0 / planar4` | 4891.54 | 118.07 |
+| `q8_0 / planar6` | 4811.22 | 116.85 |
+| `q8_0 / f16` | 4597.21 | 121.38 |
+| `planar6 / planar6` | 4298.09 | 115.67 |
+
+Takeaways: `planar3` on V is close to free in PPL while cutting V-cache memory from
+16 bit to 3.25 bit per element (~4.9×); `planar6` on V (6.5 bpe, ~2.5×) costs nothing
+measurable but saves less, so it is the safe choice when quality matters more than VRAM.
+Putting a RotorQuant quantizer on **K** is not viable at any bit width (the K-side cliff
+sits around 5–6 bit and even 6-bit loses ~41 PPL on this 0.5B model), which is why `q8_0`
+(or `f16`) K + `planar3` V is the recommended pairing. All vec-kernel pairs run at
+4.3–7.7 k t/s prompt and ~107–125 t/s generation on the RX 6600M; a silent CPU fallback
+shows up as a pp512 collapse to a few hundred t/s and is detectable with `FADBG=1`.
+
+Correctness evidence, and what it does *not* cover:
+
+- The KV path was checked numerically, not just by eyeballing loss: dumping the
+  dequantized K that FA consumes (`KVTD=1`) and re-quantizing the pre-quantization
+  `SET_ROWS` source (`KSRC=1`) on the host agrees to 3e-5…3e-4 relative, so the CUDA
+  quantize/dequantize/pack layout, the 64-element block, and the FA-side dequant all
+  match each other. What is left is quantizer resolution (per-block absmax ranges of
+  ~2% relative K error after the rotation), which is why K cannot be compressed here.
+- `test-backend-ops -b ROCm0 -o FLASH_ATTN_EXT` finishes with 0 failures, but every
+  `planar*`/`iso*` FA case is *skipped* as `not supported [ROCm0]` (only the `q8_0` cases
+  actually execute). That run therefore proves the admission logic is consistent with the
+  backend, not that RotorQuant FA numerics are right; the PPL table above and the
+  setup-guard smoke tests are the real evidence.
 
 ### 🦅 EAGLE3 Speculative Decoding
 Full integration of [EAGLE3](https://github.com/SafeAILab/EAGLE) (Lossless Acceleration of LLM Decoding by Feature Extrapolation) by [Yuhui Li et al. / SafeAILab](https://github.com/SafeAILab/EAGLE):

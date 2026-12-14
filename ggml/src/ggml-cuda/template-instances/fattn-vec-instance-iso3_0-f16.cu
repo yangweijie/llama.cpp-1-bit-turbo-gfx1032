@@ -1,0 +1,7 @@
+// RotorQuant: quantized K (IsoQuant 3-bit) with F16 V.
+
+#include "../fattn-vec.cuh"
+
+DECL_FATTN_VEC_CASE( 64, GGML_TYPE_ISO3_0, GGML_TYPE_F16);
+DECL_FATTN_VEC_CASE(128, GGML_TYPE_ISO3_0, GGML_TYPE_F16);
+DECL_FATTN_VEC_CASE(256, GGML_TYPE_ISO3_0, GGML_TYPE_F16);

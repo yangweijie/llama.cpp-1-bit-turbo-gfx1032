@@ -5645,6 +5645,14 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
                     if (!validate_fp16(q[i].rnorm, i)) { return false; }
                 }
             } break;
+        case GGML_TYPE_PLANAR6_0:
+            {
+                const block_planar6_0 * q = (const block_planar6_0 *)(data);
+                for (size_t i = 0; i < nb; ++i) {
+                    if (!validate_fp16(q[i].norm, i)) { return false; }
+                    if (!validate_fp16(q[i].rnorm, i)) { return false; }
+                }
+            } break;
         case GGML_TYPE_ISO3_0:
             {
                 const block_iso3_0 * q = (const block_iso3_0 *)(data);

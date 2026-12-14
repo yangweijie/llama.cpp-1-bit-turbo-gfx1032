@@ -489,6 +489,9 @@ static ggml_type ggml_type_from_name(const std::string & s) {
     if (s == "planar4") {
         return GGML_TYPE_PLANAR4_0;
     }
+    if (s == "planar6") {
+        return GGML_TYPE_PLANAR6_0;
+    }
     if (s == "iso3") {
         return GGML_TYPE_ISO3_0;
     }

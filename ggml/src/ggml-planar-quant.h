@@ -28,6 +28,14 @@ void quantize_row_planar4_0    (const float * GGML_RESTRICT x, void            *
 void dequantize_row_planar4_0  (const void  * GGML_RESTRICT x, float           * GGML_RESTRICT y, int64_t k);
 size_t quantize_planar4_0(const float * src, void * dst, int64_t nrows, int64_t n_per_row, const float * imatrix);
 
+// ---------------------------------------------------------------------------
+// PlanarQuant 6-bit (block_planar6_0)
+// ---------------------------------------------------------------------------
+void quantize_row_planar6_0_ref(const float * GGML_RESTRICT x, block_planar6_0 * GGML_RESTRICT y, int64_t k);
+void quantize_row_planar6_0    (const float * GGML_RESTRICT x, void            * GGML_RESTRICT y, int64_t k);
+void dequantize_row_planar6_0  (const void  * GGML_RESTRICT x, float           * GGML_RESTRICT y, int64_t k);
+size_t quantize_planar6_0(const float * src, void * dst, int64_t nrows, int64_t n_per_row, const float * imatrix);
+
 #ifdef __cplusplus
 }
 #endif

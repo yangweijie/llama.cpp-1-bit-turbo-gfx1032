@@ -123,7 +123,16 @@ static __device__ __forceinline__ void dequantize_q8_0(const void * vx, const in
 }
 
 // RotorQuant dequantize functions
-// planar3_0: norm(f16) + qs[32](2-bit mag) + signs[16](1-bit sign), 128 elements
+// The GPU KV-cache path applies a block Hadamard rotation to K before quantization
+// (see rotorquant_rot_inplace in cpy-utils.cuh), which makes the block magnitudes
+// much more uniform; the 3-bit sign/magnitude table is the uniform
+// {0.125, 0.375, 0.625, 0.875} one, max-normalized per block. Q is rotated
+// identically in the FA vec kernel, so Q·K is preserved.
+// Model weights quantized to planar3/iso3 are never rotated.
+static __device__ __forceinline__ float rotorquant_mag3(const int m) {
+    return (m == 0) ? 0.125f : ((m == 1) ? 0.375f : ((m == 2) ? 0.625f : 0.875f));
+}
+// planar3_0: norm(f16) + qs[32](2-bit mag) + signs[16](1-bit sign), 64 elements
 static __device__ __forceinline__ void dequantize_planar3_0(const void * vx, const int64_t ib, const int iqs, float2 & v) {
     const block_planar3_0 * x = (const block_planar3_0 *) vx;
     const float norm = __half2float(x[ib].norm);
@@ -131,19 +140,20 @@ static __device__ __forceinline__ void dequantize_planar3_0(const void * vx, con
     const int j0 = iqs;
     const int j1 = iqs + 1;
 
-    // Centroids: 0.125, 0.375, 0.625, 0.875 (Lloyd-Max 4-level uniform [0,1])
-    const float centroids[4] = { 0.125f, 0.375f, 0.625f, 0.875f };
-
+    // Centroids 0.125/0.375/0.625/0.875 written as arithmetic (avoid dynamically
+    // indexed local array, which miscompiles on some HIP targets).
     const int midx0 = (x[ib].qs[j0 / 4] >> ((j0 % 4) * 2)) & 0x3;
     const int sign0 = (x[ib].signs[j0 / 8] >> (j0 % 8)) & 0x1;
-    v.x = sign0 ? -(centroids[midx0] * norm) : (centroids[midx0] * norm);
+    const float mag0 = rotorquant_mag3(midx0) * norm;
+    v.x = sign0 ? -mag0 : mag0;
 
     const int midx1 = (x[ib].qs[j1 / 4] >> ((j1 % 4) * 2)) & 0x3;
     const int sign1 = (x[ib].signs[j1 / 8] >> (j1 % 8)) & 0x1;
-    v.y = sign1 ? -(centroids[midx1] * norm) : (centroids[midx1] * norm);
+    const float mag1 = rotorquant_mag3(midx1) * norm;
+    v.y = sign1 ? -mag1 : mag1;
 }
 
-// planar4_0: norm(f16) + rnorm(f16) + qs[64](4-bit nibble-packed), 128 elements
+// planar4_0: norm(f16) + rnorm(f16) + qs[64](4-bit nibble-packed), 64 elements
 static __device__ __forceinline__ void dequantize_planar4_0(const void * vx, const int64_t ib, const int iqs, float2 & v) {
     const block_planar4_0 * x = (const block_planar4_0 *) vx;
     const float norm  = __half2float(x[ib].norm);
@@ -158,6 +168,30 @@ static __device__ __forceinline__ void dequantize_planar4_0(const void * vx, con
     v.y = ((float)q1 - 7.5f) * scale;
 }
 
+// planar6_0: norm(f16) + rnorm(f16) + qs[48](6-bit, 4 values per 3 bytes), 64 elements
+//
+// Values are packed as little-endian 24-bit words: word = q0 | q1<<6 | q2<<12 | q3<<18,
+// with the word for elements [4g, 4g+4) stored at qs[3g..3g+2].
+static __device__ __forceinline__ void dequantize_planar6_0(const void * vx, const int64_t ib, const int iqs, float2 & v) {
+    const block_planar6_0 * x = (const block_planar6_0 *) vx;
+    const float norm  = __half2float(x[ib].norm);
+    const float scale = norm / 31.5f;
+    const int j0 = iqs;
+    const int j1 = iqs + 1;
+
+    const int g0 = j0 / 4, s0 = j0 % 4;
+    const int g1 = j1 / 4, s1 = j1 % 4;
+
+    const uint32_t w0 = (uint32_t) x[ib].qs[3*g0 + 0] | ((uint32_t) x[ib].qs[3*g0 + 1] << 8) | ((uint32_t) x[ib].qs[3*g0 + 2] << 16);
+    const uint32_t w1 = (uint32_t) x[ib].qs[3*g1 + 0] | ((uint32_t) x[ib].qs[3*g1 + 1] << 8) | ((uint32_t) x[ib].qs[3*g1 + 2] << 16);
+
+    const int q0 = (int)((w0 >> (6*s0)) & 0x3Fu);
+    const int q1 = (int)((w1 >> (6*s1)) & 0x3Fu);
+
+    v.x = ((float)q0 - 31.5f) * scale;
+    v.y = ((float)q1 - 31.5f) * scale;
+}
+
 // iso3_0: identical layout to planar3_0
 static __device__ __forceinline__ void dequantize_iso3_0(const void * vx, const int64_t ib, const int iqs, float2 & v) {
     const block_iso3_0 * x = (const block_iso3_0 *) vx;
@@ -165,15 +199,15 @@ static __device__ __forceinline__ void dequantize_iso3_0(const void * vx, const 
     const int j0 = iqs;
     const int j1 = iqs + 1;
 
-    const float centroids[4] = { 0.125f, 0.375f, 0.625f, 0.875f };
-
     const int midx0 = (x[ib].qs[j0 / 4] >> ((j0 % 4) * 2)) & 0x3;
     const int sign0 = (x[ib].signs[j0 / 8] >> (j0 % 8)) & 0x1;
-    v.x = sign0 ? -(centroids[midx0] * norm) : (centroids[midx0] * norm);
+    const float mag0 = rotorquant_mag3(midx0) * norm;
+    v.x = sign0 ? -mag0 : mag0;
 
     const int midx1 = (x[ib].qs[j1 / 4] >> ((j1 % 4) * 2)) & 0x3;
     const int sign1 = (x[ib].signs[j1 / 8] >> (j1 % 8)) & 0x1;
-    v.y = sign1 ? -(centroids[midx1] * norm) : (centroids[midx1] * norm);
+    const float mag1 = rotorquant_mag3(midx1) * norm;
+    v.y = sign1 ? -mag1 : mag1;
 }
 
 // iso4_0: identical layout to planar4_0

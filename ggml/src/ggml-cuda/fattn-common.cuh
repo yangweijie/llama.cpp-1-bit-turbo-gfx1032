@@ -3,6 +3,7 @@
 #include "common.cuh"
 #include "convert.cuh"
 #include "vecdotq.cuh"
+#include "dequantize.cuh"
 
 #include <cstdint>
 
@@ -577,7 +578,7 @@ static __device__ __forceinline__ void dequantize_V_q8_0(const void * __restrict
     }
 }
 
-// RotorQuant: PlanarQuant 3-bit V dequantization (2-bit magnitude + 1-bit sign, QK=128)
+// RotorQuant: PlanarQuant 3-bit V dequantization (2-bit magnitude + 1-bit sign, QK=64)
 // Centroids: {0.125, 0.375, 0.625, 0.875} = (2*idx + 1) / 8
 template <typename T, int ne>
 static __device__ __forceinline__ void dequantize_V_planar3_0(const void * __restrict__ vx, void * __restrict__ dst, const int64_t i0) {
@@ -620,7 +621,7 @@ static __device__ __forceinline__ void dequantize_V_planar3_0(const void * __res
     }
 }
 
-// RotorQuant: PlanarQuant 4-bit V dequantization (nibble-packed, QK=128)
+// RotorQuant: PlanarQuant 4-bit V dequantization (nibble-packed, QK=64)
 // val = (nibble - 7.5) * norm / 7.5
 template <typename T, int ne>
 static __device__ __forceinline__ void dequantize_V_planar4_0(const void * __restrict__ vx, void * __restrict__ dst, const int64_t i0) {
@@ -630,6 +631,7 @@ static __device__ __forceinline__ void dequantize_V_planar4_0(const void * __res
     const int     pos = (int)(i0 % QK_PLANAR4);
 
     const float scale = __half2float(x[ib].norm) / 7.5f;
+
 
     static_assert(ne == 2 || ne == 4, "bad ne");
 
@@ -655,6 +657,55 @@ static __device__ __forceinline__ void dequantize_V_planar4_0(const void * __res
             const int p = pos + l;
             const int nibble = (x[ib].qs[p >> 1] >> (4 * (p & 1))) & 0xF;
             ((float *) dst)[l] = ((float)nibble - 7.5f) * scale;
+        }
+    } else {
+        static_assert(std::is_same_v<T, void>, "bad type");
+    }
+}
+
+// RotorQuant: PlanarQuant 6-bit V dequantization (6-bit index, 4 values per 3 bytes, QK=64)
+// val = (q - 31.5) * norm / 31.5
+template <typename T, int ne>
+static __device__ __forceinline__ void dequantize_V_planar6_0(const void * __restrict__ vx, void * __restrict__ dst, const int64_t i0) {
+    const block_planar6_0 * x = (const block_planar6_0 *) vx;
+
+    const int64_t ib  = i0 / QK_PLANAR6;
+    const int     pos = (int)(i0 % QK_PLANAR6);
+
+    const float scale = __half2float(x[ib].norm) / 31.5f;
+
+    static_assert(ne == 2 || ne == 4, "bad ne");
+
+#ifdef FP16_AVAILABLE
+    if constexpr (std::is_same_v<T, half>) {
+        const half2 d = __half2half2(__float2half(scale));
+#pragma unroll
+        for (int l0 = 0; l0 < ne; l0 += 2) {
+            float v[2];
+#pragma unroll
+            for (int k = 0; k < 2; ++k) {
+                const int p = pos + l0 + k;
+                const int g = p >> 2;
+                const int w = (int) x[ib].qs[3*g + 0]
+                            | ((int) x[ib].qs[3*g + 1] << 8)
+                            | ((int) x[ib].qs[3*g + 2] << 16);
+                const int q = (w >> (6 * (p & 3))) & 0x3F;
+                v[k] = (float)q - 31.5f;
+            }
+            ((half2 *) dst)[l0/2] = d * make_half2(__float2half(v[0]), __float2half(v[1]));
+        }
+    } else
+#endif // FP16_AVAILABLE
+    if constexpr (std::is_same_v<T, float>) {
+#pragma unroll
+        for (int l = 0; l < ne; ++l) {
+            const int p = pos + l;
+            const int g = p >> 2;
+            const int w = (int) x[ib].qs[3*g + 0]
+                        | ((int) x[ib].qs[3*g + 1] << 8)
+                        | ((int) x[ib].qs[3*g + 2] << 16);
+            const int q = (w >> (6 * (p & 3))) & 0x3F;
+            ((float *) dst)[l] = ((float)q - 31.5f) * scale;
         }
     } else {
         static_assert(std::is_same_v<T, void>, "bad type");
@@ -743,6 +794,107 @@ static __device__ __forceinline__ void dequantize_V_iso4_0(const void * __restri
     }
 }
 
+// RotorQuant: K stored in PlanarQuant/IsoQuant format. Dequantize on the fly and
+// accumulate the dot product with Q element-wise (no q8 quantization of Q).
+static __device__ __forceinline__ void rotorquant_deq_pair(const block_planar3_0 * p, const int pos, float2 & v) {
+    dequantize_planar3_0((const void *) p, 0, pos, v);
+}
+static __device__ __forceinline__ void rotorquant_deq_pair(const block_iso3_0 * p, const int pos, float2 & v) {
+    dequantize_iso3_0((const void *) p, 0, pos, v);
+}
+static __device__ __forceinline__ void rotorquant_deq_pair(const block_planar4_0 * p, const int pos, float2 & v) {
+    dequantize_planar4_0((const void *) p, 0, pos, v);
+}
+static __device__ __forceinline__ void rotorquant_deq_pair(const block_planar6_0 * p, const int pos, float2 & v) {
+    dequantize_planar6_0((const void *) p, 0, pos, v);
+}
+static __device__ __forceinline__ void rotorquant_deq_pair(const block_iso4_0 * p, const int pos, float2 & v) {
+    dequantize_iso4_0((const void *) p, 0, pos, v);
+}
+
+template <int D, int nthreads, typename block_t, int QK, bool is3bit>
+static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_rotorquant(
+        const char * __restrict__ K_c, const void * __restrict__ Q_v) {
+
+    const block_t * K_q = (const block_t *) K_c;
+
+    constexpr int cpy_nb = ggml_cuda_get_max_cpy_bytes();
+    constexpr int cpy_ne = cpy_nb / 4; // half2 per thread per iteration
+
+    float sum = 0.0f;
+
+    // Same element mapping as vec_dot_fattn_vec_KQ_f16: thread tid handles the contiguous
+    // chunk [tid*cpy_ne, +cpy_ne) of half2 within each nthreads*cpy_ne block, while Q is
+    // stored compactly as Q_v[k_KQ_0/nthreads + k_KQ_1].
+#pragma unroll
+    for (int k_KQ_0 = 0; k_KQ_0 < D/2; k_KQ_0 += nthreads*cpy_ne) {
+#pragma unroll
+        for (int k_KQ_1 = 0; k_KQ_1 < cpy_ne; ++k_KQ_1) {
+            const int ih  = k_KQ_0 + (threadIdx.x % nthreads)*cpy_ne + k_KQ_1; // half2 index
+
+            const int kk0 = 2*ih;
+            const int ib  = kk0 / QK;
+            const int pos0 = kk0 % QK; // always even
+
+            float2 kv2;
+            {
+                rotorquant_deq_pair(&K_q[ib], pos0, kv2);
+            }
+
+            const float kv[2] = { kv2.x, kv2.y };
+#ifdef V_DOT2_F32_F16_AVAILABLE
+            const float2 q = __half22float2(((const half2 *) Q_v)[k_KQ_0/nthreads + k_KQ_1]);
+#else
+            const float2 q = ((const float2 *) Q_v)[k_KQ_0/nthreads + k_KQ_1];
+#endif // V_DOT2_F32_F16_AVAILABLE
+
+            sum += kv[0]*q.x + kv[1]*q.y;
+        }
+    }
+
+    return sum;
+}
+
+template<int D, int nthreads>
+static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_planar3_0(
+        const char * __restrict__ K_c, const void * __restrict__ Q_v, const int * __restrict__ Q_q8, const void * __restrict__ Q_ds_v) {
+    GGML_UNUSED(Q_q8);
+    GGML_UNUSED(Q_ds_v);
+    return vec_dot_fattn_vec_KQ_rotorquant<D, nthreads, block_planar3_0, QK_PLANAR3, true>(K_c, Q_v);
+}
+
+template<int D, int nthreads>
+static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_planar4_0(
+        const char * __restrict__ K_c, const void * __restrict__ Q_v, const int * __restrict__ Q_q8, const void * __restrict__ Q_ds_v) {
+    GGML_UNUSED(Q_q8);
+    GGML_UNUSED(Q_ds_v);
+    return vec_dot_fattn_vec_KQ_rotorquant<D, nthreads, block_planar4_0, QK_PLANAR4, false>(K_c, Q_v);
+}
+
+template<int D, int nthreads>
+static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_planar6_0(
+        const char * __restrict__ K_c, const void * __restrict__ Q_v, const int * __restrict__ Q_q8, const void * __restrict__ Q_ds_v) {
+    GGML_UNUSED(Q_q8);
+    GGML_UNUSED(Q_ds_v);
+    return vec_dot_fattn_vec_KQ_rotorquant<D, nthreads, block_planar6_0, QK_PLANAR6, false>(K_c, Q_v);
+}
+
+template<int D, int nthreads>
+static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_iso3_0(
+        const char * __restrict__ K_c, const void * __restrict__ Q_v, const int * __restrict__ Q_q8, const void * __restrict__ Q_ds_v) {
+    GGML_UNUSED(Q_q8);
+    GGML_UNUSED(Q_ds_v);
+    return vec_dot_fattn_vec_KQ_rotorquant<D, nthreads, block_iso3_0, QK_ISO3, true>(K_c, Q_v);
+}
+
+template<int D, int nthreads>
+static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_iso4_0(
+        const char * __restrict__ K_c, const void * __restrict__ Q_v, const int * __restrict__ Q_q8, const void * __restrict__ Q_ds_v) {
+    GGML_UNUSED(Q_q8);
+    GGML_UNUSED(Q_ds_v);
+    return vec_dot_fattn_vec_KQ_rotorquant<D, nthreads, block_iso4_0, QK_ISO4, false>(K_c, Q_v);
+}
+
 template <ggml_type type_K, int D, int nthreads>
 constexpr __device__ vec_dot_KQ_t get_vec_dot_KQ() {
     if constexpr (type_K == GGML_TYPE_F16) {
@@ -759,6 +911,16 @@ constexpr __device__ vec_dot_KQ_t get_vec_dot_KQ() {
         return vec_dot_fattn_vec_KQ_q8_0<D, nthreads>;
     } else if constexpr (type_K == GGML_TYPE_BF16) {
         return vec_dot_fattn_vec_KQ_bf16<D, nthreads>;
+    } else if constexpr (type_K == GGML_TYPE_PLANAR3_0) {
+        return vec_dot_fattn_vec_KQ_planar3_0<D, nthreads>;
+    } else if constexpr (type_K == GGML_TYPE_PLANAR4_0) {
+        return vec_dot_fattn_vec_KQ_planar4_0<D, nthreads>;
+    } else if constexpr (type_K == GGML_TYPE_PLANAR6_0) {
+        return vec_dot_fattn_vec_KQ_planar6_0<D, nthreads>;
+    } else if constexpr (type_K == GGML_TYPE_ISO3_0) {
+        return vec_dot_fattn_vec_KQ_iso3_0<D, nthreads>;
+    } else if constexpr (type_K == GGML_TYPE_ISO4_0) {
+        return vec_dot_fattn_vec_KQ_iso4_0<D, nthreads>;
     } else {
         static_assert(type_K == -1, "bad type");
         return nullptr;
@@ -785,6 +947,8 @@ constexpr __device__ dequantize_V_t get_dequantize_V() {
         return dequantize_V_planar3_0<T, ne>;
     } else if constexpr (type_V == GGML_TYPE_PLANAR4_0) {
         return dequantize_V_planar4_0<T, ne>;
+    } else if constexpr (type_V == GGML_TYPE_PLANAR6_0) {
+        return dequantize_V_planar6_0<T, ne>;
     } else if constexpr (type_V == GGML_TYPE_ISO3_0) {
         return dequantize_V_iso3_0<T, ne>;
     } else if constexpr (type_V == GGML_TYPE_ISO4_0) {

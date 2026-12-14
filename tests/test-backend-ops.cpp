@@ -1310,6 +1310,11 @@ struct test_case {
         for (ggml_backend_t backend : {backend1, backend2}) {
             for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
                 if (!ggml_backend_supports_op(backend, t)) {
+                    if (getenv("FADBG")) {
+                        fprintf(stderr, "[TBDGB] unsupported op=%s(%s) type=%s src0=%s the_case=%s\n",
+                                ggml_op_name(t->op), t->name, ggml_type_name(t->type),
+                                t->src[0] ? ggml_type_name(t->src[0]->type) : "-", current_op_name.c_str());
+                    }
                     supported = false;
                     break;
                 }
@@ -8794,7 +8799,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                                             for (int nb : { 1, 3, 32, 75, }) {
                                                 for (ggml_prec prec : {GGML_PREC_F32, GGML_PREC_DEFAULT}) {
                                                     if (hsk != 128 && prec == GGML_PREC_DEFAULT) continue;
-                                                    for (ggml_type type_KV : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) {
+                                                    for (ggml_type type_KV : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, GGML_TYPE_PLANAR3_0, GGML_TYPE_PLANAR4_0, GGML_TYPE_PLANAR6_0}) {
                                                         if (type_KV != GGML_TYPE_F16 && hsk != 64 && hsk != 72) continue;
                                                         test_cases.emplace_back(new test_flash_attn_ext(
                                                                     hsk, hsv, nh, {nr2, nr3}, kv, nb, mask, sinks, max_bias, logit_softcap, prec, type_KV));

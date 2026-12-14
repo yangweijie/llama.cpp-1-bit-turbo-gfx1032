@@ -2249,7 +2249,102 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
     return use_mul_mat_vec_q;
 }
 
+// the RotorQuant attention rotation multiplies by a Hadamard matrix (orthonormal and symmetric), so
+// "mul_mat(rot, x)" is just a scaled fast Walsh-Hadamard transform of every row of x, exactly like
+// the CPU implementation of GGML_HINT_SRC0_IS_HADAMARD (see ggml-cpu/ops.cpp). The generic F32
+// mul_mat would otherwise go through cuBLAS/hipBLAS, which aborts on setups where the hipBLAS handle
+// cannot be created, so do the transform in place instead of calling into the BLAS library.
+static __global__ void k_mul_mat_hadamard_f32(
+        const float * __restrict__ src,
+              float * __restrict__ dst,
+        const int64_t ne1, const int64_t ne2,
+        const int64_t nb11, const int64_t nb12, const int64_t nb13,
+        const int64_t nb1,  const int64_t nb2,  const int64_t nb3,
+        const int n) {
+    extern __shared__ float sh[];
+
+    const int64_t r   = blockIdx.x;
+    const int64_t i13 = r / (ne1*ne2);
+    const int64_t rem = r - i13*ne1*ne2;
+    const int64_t i12 = rem / ne1;
+    const int64_t i11 = rem - i12*ne1;
+
+    const float * src_row = (const float *) ((const char *) src + i11*nb11 + i12*nb12 + i13*nb13);
+          float * dst_row = (      float *) ((      char *) dst + i11*nb1  + i12*nb2  + i13*nb3);
+
+    const float scale = 1.0f/sqrtf((float) n);
+
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        sh[i] = src_row[i]*scale;
+    }
+    __syncthreads();
+
+    for (int len = 1; len < n; len <<= 1) {
+        for (int p = threadIdx.x; p < n/2; p += blockDim.x) {
+            const int i = (p/len)*2*len + (p % len);
+            const float u = sh[i];
+            const float v = sh[i + len];
+            sh[i]       = u + v;
+            sh[i + len] = u - v;
+        }
+        __syncthreads();
+    }
+
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        dst_row[i] = sh[i];
+    }
+}
+
+// returns true if the op was handled here
+static bool ggml_cuda_mul_mat_hadamard(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
+    if (ggml_get_op_params_i32(dst, 1) != GGML_HINT_SRC0_IS_HADAMARD) {
+        return false;
+    }
+
+    if (src0->type != GGML_TYPE_F32 || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
+        return false;
+    }
+
+    // src0 is an n x n Hadamard matrix, the transform runs over the rows of src1
+    const int64_t n = src0->ne[0];
+    if (src0->ne[1] != n || n < 2 || n > 256 || (n & (n - 1)) != 0 || src0->ne[2] != 1 || src0->ne[3] != 1) {
+        return false;
+    }
+
+    // only handle the plain case where dst has exactly the shape of src1
+    if (src1->ne[0] != n || dst->ne[0] != n ||
+        src1->ne[1] != dst->ne[1] || src1->ne[2] != dst->ne[2] || src1->ne[3] != dst->ne[3]) {
+        return false;
+    }
+
+    if ((src0->buffer && ggml_backend_buft_is_cuda_split(src0->buffer->buft)) ||
+        (src1->buffer && ggml_backend_buft_is_cuda_split(src1->buffer->buft))) {
+        return false;
+    }
+
+    const int64_t nr = src1->ne[1]*src1->ne[2]*src1->ne[3];
+    if (nr == 0) {
+        return true;
+    }
+
+    cudaStream_t stream = ctx.stream();
+
+    const int block_size = n < 32 ? 32 : n;
+    k_mul_mat_hadamard_f32<<<nr, block_size, n*sizeof(float), stream>>>(
+        (const float *) src1->data, (float *) dst->data,
+        src1->ne[1], src1->ne[2],
+        src1->nb[1], src1->nb[2], src1->nb[3],
+        dst->nb[1],  dst->nb[2],  dst->nb[3],
+        (int) n);
+
+    return true;
+}
+
 static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+    if (ggml_cuda_mul_mat_hadamard(ctx, src0, src1, dst)) {
+        return;
+    }
+
     const bool split = ggml_backend_buft_is_cuda_split(src0->buffer->buft);
 
     // If src0 is a temporary compute buffer it may have some padding that needs to be cleared for mul_mat_vec_q or mul_mat_q.
@@ -2522,6 +2617,54 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             ggml_cuda_op_get_rows_back(ctx, dst);
             break;
         case GGML_OP_SET_ROWS:
+            {
+                // KSRC: dump pre-quantization source (pre-rotation K) for per-channel statistics calibration
+                static int g_sr_idx = 0;
+                const char * env_ksrc = getenv("KSRC");
+                if (env_ksrc && g_sr_idx < atoi(env_ksrc)) {
+                    ggml_tensor * s0 = dst->src[0];
+                    if (s0 && s0->data && (s0->type == GGML_TYPE_F32 || s0->type == GGML_TYPE_F16) &&
+                        s0->ne[0] >= 64 && s0->ne[0] % 64 == 0) {
+                        CUDA_CHECK(cudaDeviceSynchronize());
+                        const size_t nbytes = ggml_nbytes(s0);
+                        std::vector<uint8_t> sbuf(nbytes);
+                        if (ggml_backend_buffer_is_host(s0->buffer)) {
+                            memcpy(sbuf.data(), s0->data, nbytes);
+                        } else {
+                            CUDA_CHECK(cudaMemcpy(sbuf.data(), s0->data, nbytes, cudaMemcpyDeviceToHost));
+                        }
+                        const int ne0  = (int) s0->ne[0];
+                        const int n1   = (int) s0->ne[1];
+                        const int n2   = (int) s0->ne[2];
+                        const bool src_is_f32 = s0->type == GGML_TYPE_F32;
+                        if (true) {
+                        fprintf(stderr, "[KSRC] call=%d dst=%s src=%s ne=[%lld,%lld,%lld,%lld] nb=[%zu,%zu,%zu]\n",
+                                g_sr_idx, ggml_type_name(dst->type), ggml_type_name(s0->type),
+                                (long long) s0->ne[0], (long long) s0->ne[1], (long long) s0->ne[2], (long long) s0->ne[3],
+                                s0->nb[0], s0->nb[1], s0->nb[2]);
+                        for (int i1 = 0; i1 < n1; ++i1) {
+                            for (int i2 = 0; i2 < n2; ++i2) {
+                                const char * pp = (const char *) sbuf.data() + (size_t) i1*s0->nb[1] + (size_t) i2*s0->nb[2];
+                                float v[512] = {0};
+                                if (src_is_f32) {
+                                    memcpy(v, pp, (size_t) ne0 * sizeof(float));
+                                } else {
+                                    const ggml_fp16_t * h = (const ggml_fp16_t *) pp;
+                                    for (int i = 0; i < ne0; i++) { v[i] = ggml_fp16_to_fp32(h[i]); }
+                                }
+                                bool any = false;
+                                for (int i = 0; i < ne0; i++) { if (v[i] != 0.0f) { any = true; break; } }
+                                if (!any) { continue; }
+                                fprintf(stderr, "[KS] %d %d %d", g_sr_idx, i1, i2);
+                                for (int i = 0; i < ne0; i++) { fprintf(stderr, " %.6g", v[i]); }
+                                fprintf(stderr, "\n");
+                            }
+                        }
+                        }
+                    }
+                }
+                g_sr_idx++;
+            }
             ggml_cuda_op_set_rows(ctx, dst);
             break;
         case GGML_OP_SET:
@@ -2792,9 +2935,201 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
         case GGML_OP_ARGSORT:
             ggml_cuda_op_argsort(ctx, dst);
             break;
-        case GGML_OP_FLASH_ATTN_EXT:
+        case GGML_OP_FLASH_ATTN_EXT: {
+            static int kv_dump_count = 0;
+            // KVRAW: dump raw (pre-rotation) K for per-channel statistics calibration
+            {
+                static int  g_fa_idx = 0;
+                const char * env_raw = getenv("KVRAW");
+                if (env_raw) {
+                    ggml_tensor * Kt = dst->src[1];
+                    const int at = getenv("KVRAW_AT") ? atoi(getenv("KVRAW_AT")) : 400;
+                    if (Kt && Kt->data && g_fa_idx >= at && g_fa_idx < at + 3) {
+                        CUDA_CHECK(cudaDeviceSynchronize());
+                        const size_t nbytes = ggml_nbytes(Kt);
+                        std::vector<uint8_t> buf(nbytes);
+                        CUDA_CHECK(cudaMemcpy(buf.data(), Kt->data, nbytes, cudaMemcpyDeviceToHost));
+                        const int ne0 = (int) Kt->ne[0];
+                        const int ntok = (int) Kt->ne[1];
+                        const int nh   = (int) Kt->ne[2];
+                        for (int tok = 0; tok < ntok; ++tok) {
+                            for (int h = 0; h < nh; ++h) {
+                                const char * pp = (const char *) buf.data() + (size_t) tok*Kt->nb[1] + (size_t) h*Kt->nb[2];
+                                float v[512] = {0};
+                                ggml_get_type_traits(Kt->type)->to_float(pp, v, ne0);
+                                bool any = false;
+                                for (int i = 0; i < ne0; i++) { if (v[i] != 0.0f) { any = true; break; } }
+                                if (!any) { continue; }
+                                fprintf(stderr, "[KR] %d %d", tok, h);
+                                for (int i = 0; i < ne0; i++) { fprintf(stderr, " %.6g", v[i]); }
+                                fprintf(stderr, "\n");
+                            }
+                        }
+                    }
+                    g_fa_idx++;
+                }
+            }
+            const int kv_dump_at = getenv("KVDUMP_AT") ? atoi(getenv("KVDUMP_AT")) : 0;
+            const int kv_cur = kv_dump_count++;
+            if (getenv("KVTD")) {
+                const int td_at = getenv("KVTD_AT") ? atoi(getenv("KVTD_AT")) : 300;
+                if (kv_cur == td_at) {
+                    ggml_tensor * Kt = dst->src[1];
+                    ggml_tensor * Qt = dst->src[0];
+                    CUDA_CHECK(cudaDeviceSynchronize());
+                    if (Kt && Kt->data) {
+                        const size_t nb_k = ggml_nbytes(Kt);
+                        std::vector<uint8_t> b2(nb_k);
+                        CUDA_CHECK(cudaMemcpy(b2.data(), Kt->data, nb_k, cudaMemcpyDeviceToHost));
+                        const int nv0 = (int) Kt->ne[0];
+                        const int ntk = (int) Kt->ne[1];
+                        const int nhh = (int) Kt->ne[2];
+                        fprintf(stderr, "[KTD] type=%s ne=[%d,%d,%d] nb1=%zu nb2=%zu\n", ggml_type_name(Kt->type), nv0, ntk, nhh, Kt->nb[1], Kt->nb[2]);
+                        for (int tk = 0; tk < ntk; ++tk) {
+                            for (int h = 0; h < nhh; ++h) {
+                                const char * pp = (const char *) b2.data() + (size_t) tk * Kt->nb[1] + (size_t) h * Kt->nb[2];
+                                float vv[512] = {0};
+                                if (Kt->type == GGML_TYPE_F32) {
+                                    memcpy(vv, pp, (size_t) nv0 * sizeof(float));
+                                } else {
+                                    const ggml_type_traits * trk = ggml_get_type_traits(Kt->type);
+                                    if (!trk || !trk->to_float) { continue; }
+                                    trk->to_float(pp, vv, nv0);
+                                }
+                                bool any = false;
+                                for (int i = 0; i < nv0; i++) { if (vv[i] != 0.f) { any = true; break; } }
+                                if (!any) { continue; }
+                                fprintf(stderr, "[KTD] %d %d", tk, h);
+                                for (int i = 0; i < nv0; i++) { fprintf(stderr, " %.6g", vv[i]); }
+                                fprintf(stderr, "\n");
+                            }
+                        }
+                    }
+                    if (Qt && Qt->data) {
+                        const size_t nb_q = ggml_nbytes(Qt);
+                        std::vector<uint8_t> bq(nb_q);
+                        CUDA_CHECK(cudaMemcpy(bq.data(), Qt->data, nb_q, cudaMemcpyDeviceToHost));
+                        const int qv0 = (int) Qt->ne[0];
+                        const int qtk = (int) Qt->ne[1];
+                        const int qhh = (int) Qt->ne[2];
+                        fprintf(stderr, "[QTD] type=%s ne=[%d,%d,%d] nb1=%zu nb2=%zu\n", ggml_type_name(Qt->type), qv0, qtk, qhh, Qt->nb[1], Qt->nb[2]);
+                        for (int tk = 0; tk < qtk; ++tk) {
+                            for (int h = 0; h < qhh; ++h) {
+                                const char * pp = (const char *) bq.data() + (size_t) tk * Qt->nb[1] + (size_t) h * Qt->nb[2];
+                                float vv[512] = {0};
+                                if (Qt->type == GGML_TYPE_F32) {
+                                    memcpy(vv, pp, (size_t) qv0 * sizeof(float));
+                                } else {
+                                    const ggml_type_traits * trq = ggml_get_type_traits(Qt->type);
+                                    if (!trq || !trq->to_float) { continue; }
+                                    trq->to_float(pp, vv, qv0);
+                                }
+                                fprintf(stderr, "[QTD] %d %d", tk, h);
+                                for (int i = 0; i < qv0; i++) { fprintf(stderr, " %.6g", vv[i]); }
+                                fprintf(stderr, "\n");
+                            }
+                        }
+                    }
+                }
+            }
+            if (getenv("KVDUMP") && getenv("KVTD") == NULL && kv_cur >= kv_dump_at && kv_cur < kv_dump_at + 2) {
+                ggml_tensor * Qt = dst->src[0];
+                ggml_tensor * Kt = dst->src[1];
+                ggml_tensor * Vt = dst->src[2];
+                CUDA_CHECK(cudaDeviceSynchronize());
+                for (auto * t : { Kt, Vt }) {
+                    if (!t || !t->data) { continue; }
+                    const size_t nbytes = ggml_nbytes(t);
+                    std::vector<uint8_t> buf(nbytes);
+                    CUDA_CHECK(cudaMemcpy(buf.data(), t->data, nbytes, cudaMemcpyDeviceToHost));
+                    fprintf(stderr, "[KVDUMP] %s type=%s ne=[%lld,%lld,%lld,%lld] nb=[%zu,%zu,%zu,%zu] nbytes=%zu\n",
+                            t == Kt ? "K" : "V", ggml_type_name(t->type),
+                            (long long) t->ne[0], (long long) t->ne[1], (long long) t->ne[2], (long long) t->ne[3],
+                            t->nb[0], t->nb[1], t->nb[2], t->nb[3], nbytes);
+                    const int nv = 64;
+                    float vals[nv];
+                    ggml_get_type_traits(t->type)->to_float(buf.data(), vals, nv);
+                    fprintf(stderr, "[KVDUMP] %s vals:", t == Kt ? "K" : "V");
+                    for (int i = 0; i < nv; i++) { fprintf(stderr, " %.3f", vals[i]); }
+                    fprintf(stderr, "\n");
+                    if (t == Kt) {
+                        // raw block hex + CPU quantize round-trip (plan A: byte-level diff)
+                        {
+                            const size_t blk = ggml_row_size(Kt->type, 64);
+                            fprintf(stderr, "[KVHEX] blkbytes=%zu nb0=%zu nb1=%zu nb2=%zu\n",
+                                    blk, Kt->nb[0], Kt->nb[1], Kt->nb[2]);
+                            // scan whole K buffer: which 26-byte blocks are non-zero?
+                            {
+                                int nz = 0, first_nz = -1;
+                                std::string offs;
+                                for (size_t o = 0; o + blk <= buf.size(); o += blk) {
+                                    bool any = false;
+                                    for (size_t b = 0; b < blk; ++b) { if (buf[o + b] != 0) { any = true; break; } }
+                                    if (any) {
+                                        if (nz < 40) { char t2[32]; snprintf(t2, sizeof(t2), " %zu", o / blk); offs += t2; }
+                                        nz++; if (first_nz < 0) { first_nz = (int)(o / blk); }
+                                    }
+                                }
+                                fprintf(stderr, "[KVSCAN] nonzero_blocks=%d total_blocks=%zu first=%d idx:%s\n",
+                                        nz, buf.size() / blk, first_nz, offs.c_str());
+                            }
+                            for (int tok = 0; tok < 4; ++tok) {
+                                for (int h = 0; h < 4; ++h) {
+                                    const char * pp = (const char *) buf.data() + (size_t) tok * Kt->nb[1] + (size_t) h * Kt->nb[2];
+                                    float v[256] = {0};
+                                    ggml_get_type_traits(Kt->type)->to_float(pp, v, 64);
+                                    uint8_t rt[512] = {0};
+                                    ggml_get_type_traits(Kt->type)->from_float_ref(v, rt, 64);
+                                    fprintf(stderr, "[KVHEX] t%dh%d raw:", tok, h);
+                                    for (size_t b = 0; b < blk; ++b) { fprintf(stderr, " %02x", (uint8_t) pp[b]); }
+                                    fprintf(stderr, "\n[KVHEX] t%dh%d rtr:", tok, h);
+                                    for (size_t b = 0; b < blk; ++b) { fprintf(stderr, " %02x", rt[b]); }
+                                    fprintf(stderr, "\n");
+                                    int diff = 0;
+                                    for (size_t b = 0; b < blk; ++b) { if ((uint8_t) pp[b] != rt[b]) { diff++; } }
+                                    fprintf(stderr, "[KVHEX] t%dh%d diffbytes=%d\n", tok, h, diff);
+                                }
+                            }
+                        }
+                        // per-(token,head) view: catches row-stride / layout mixups
+                        const int ntok = (int) std::min<long long>(Kt->ne[1], 24);
+                        const int nh   = (int) std::min<long long>(Kt->ne[2], 4);
+                        for (int tok = 0; tok < ntok; ++tok) {
+                            for (int h = 0; h < nh; ++h) {
+                                const char * pp = (const char *) buf.data() + (size_t) tok * Kt->nb[1] + (size_t) h * Kt->nb[2];
+                                float tmpv[256];
+                                ggml_get_type_traits(Kt->type)->to_float(pp, tmpv, 64);
+                                float mx = 0.0f; double l2 = 0.0;
+                                for (int i = 0; i < 64; i++) { mx = std::max(mx, std::fabs(tmpv[i])); l2 += (double) tmpv[i]*tmpv[i]; }
+                                float nrm = -1.0f;
+                                if (Kt->type == GGML_TYPE_PLANAR3_0 || Kt->type == GGML_TYPE_ISO3_0 ||
+                                    Kt->type == GGML_TYPE_PLANAR4_0 || Kt->type == GGML_TYPE_ISO4_0 ||
+                                    Kt->type == GGML_TYPE_PLANAR6_0) {
+                                    ggml_half hv; memcpy(&hv, pp, sizeof(hv));
+                                    nrm = ggml_fp16_to_fp32(hv);
+                                }
+                                fprintf(stderr, "[KVDUMP] Kt%dh%d: norm=%.4f max=%.4f L2=%.2f v4= %.4f %.4f %.4f %.4f\n",
+                                        tok, h, nrm, mx, std::sqrt(l2), tmpv[0], tmpv[1], tmpv[2], tmpv[3]);
+                            }
+                        }
+                    }
+                }
+                if (false && Qt && Qt->data && (Qt->type == GGML_TYPE_F32 || Qt->type == GGML_TYPE_F16)) { // Q-dump disabled (crashes)
+                    const size_t nbytes_q = ggml_nbytes(Qt);
+                    std::vector<uint8_t> bufq(nbytes_q);
+                    CUDA_CHECK(cudaMemcpy(bufq.data(), Qt->data, nbytes_q, cudaMemcpyDeviceToHost));
+                    const int nqq = (int) std::min<long long>(Qt->ne[0], 64);
+                    float tmpq[256];
+                    ggml_get_type_traits(Qt->type)->to_float(bufq.data(), tmpq, nqq);
+                    fprintf(stderr, "[KVDUMP] Q type=%s ne=[%lld,%lld,%lld,%lld] vals:", ggml_type_name(Qt->type),
+                            (long long) Qt->ne[0], (long long) Qt->ne[1], (long long) Qt->ne[2], (long long) Qt->ne[3]);
+                    for (int i = 0; i < nqq; i++) { fprintf(stderr, " %.4f", tmpq[i]); }
+                    fprintf(stderr, "\n");
+                }
+            }
             ggml_cuda_flash_attn_ext(ctx, dst);
             break;
+        }
         case GGML_OP_CROSS_ENTROPY_LOSS:
             ggml_cuda_cross_entropy_loss(ctx, dst);
             break;
@@ -4861,6 +5196,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                        op->type == GGML_TYPE_Q4_0 || op->type == GGML_TYPE_Q4_1 || op->type == GGML_TYPE_Q5_0 ||
                        op->type == GGML_TYPE_Q5_1 || op->type == GGML_TYPE_Q8_0 || op->type == GGML_TYPE_IQ4_NL ||
                        op->type == GGML_TYPE_PLANAR3_0 || op->type == GGML_TYPE_PLANAR4_0 ||
+                       op->type == GGML_TYPE_PLANAR6_0 ||
                        op->type == GGML_TYPE_ISO3_0    || op->type == GGML_TYPE_ISO4_0 ||
                        op->type == GGML_TYPE_TQ3_0) &&
                        op->src[0]->type == GGML_TYPE_F32 &&

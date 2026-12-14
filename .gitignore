@@ -160,3 +160,9 @@ coverage/
 
 # Per-machine launcher defaults (MODEL path etc.) sourced by the launchers above
 /run-local.cmd
+
+# Local scratch outputs: PPL/bench logs, probe dumps, per-machine test artifacts
+/temp/
+/temp_hd64logs/
+/temp_probe_old.err
+/temp_probe_old.out
