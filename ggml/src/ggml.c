@@ -960,6 +960,23 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
         .type_size                = 0,
         .is_quantized             = false,
     },
+    // cluaiz: fork-only types, see CLUAIZ_PATCHES.md
+    [GGML_TYPE_PUPS_E] = {
+        .type_name                = "pups_e",
+        .blck_size                = 256,
+        .type_size                = sizeof(block_pups_e),
+        .is_quantized             = true,
+        .to_float                 = (ggml_to_float_t) dequantize_row_pups_e,
+        .from_float_ref           = NULL, // weights are loaded as they are, never quantized
+    },
+    [GGML_TYPE_PUPS_L] = {
+        .type_name                = "pups_l",
+        .blck_size                = 128,
+        .type_size                = sizeof(block_pups_l),
+        .is_quantized             = true,
+        .to_float                 = (ggml_to_float_t) dequantize_row_pups_l,
+        .from_float_ref           = NULL,
+    },
 };
 
 const struct ggml_type_traits * ggml_get_type_traits(enum ggml_type type) {

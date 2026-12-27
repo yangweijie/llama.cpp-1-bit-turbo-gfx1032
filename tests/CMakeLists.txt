@@ -403,6 +403,9 @@ if (NOT GGML_BACKEND_DL AND GGML_CPU)
     llama_build_and_test(test-col2im-1d.cpp  LABEL "main behavior backend"  LINK ggml)
     llama_build_and_test(test-conv-1d.cpp  LABEL "main behavior backend"  LINK ggml)
     llama_build_and_test(test-gelu-quick.cpp  LABEL "main behavior backend"  LINK ggml)
+    # cluaiz: Pack-of-Pups ternary types, see CLUAIZ_PATCHES.md
+    llama_build(test-pups-quants.cpp LINK ggml ggml-cpu)
+    llama_test(test-pups-quants LABEL pups)
 endif()
 
 # libmtmd

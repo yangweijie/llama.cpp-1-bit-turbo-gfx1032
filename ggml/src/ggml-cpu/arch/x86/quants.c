@@ -4188,3 +4188,125 @@ void ggml_vec_dot_iq4_xs_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const v
     ggml_vec_dot_iq4_xs_q8_K_generic(n, s, bs, vx, bx, vy, by, nrc);
 #endif
 }
+
+// cluaiz: fork-only, see CLUAIZ_PATCHES.md (patch 4)
+//
+// pups_e x q8_K. The generic kernel decodes every trit with two integer divisions and takes a
+// square root per group of 4 values. Here the trits of a block are decoded once through a constant
+// table, the step of a group comes from 20 precomputed floats (4 codes x 5 counts of nonzero
+// trits), and the dot product is integer work in 32-bit lanes. The result differs from the generic
+// kernel only in the order of the float additions.
+
+// trit + 1 (0..2) of byte b at position p, the low digit first: the base-3 digit is the trit
+// shifted by one; 8 entries per byte so that the index is 8 * b + p
+#define PUPS_POW3(p) ((p) == 0 ? 1 : (p) == 1 ? 3 : (p) == 2 ? 9 : (p) == 3 ? 27 : 81)
+#define PUPS_TRIT(b, p) ((uint8_t) (((b) / PUPS_POW3(p)) % 3))
+#define PUPS_L8(b) \
+    PUPS_TRIT(b, 0), PUPS_TRIT(b, 1), PUPS_TRIT(b, 2), PUPS_TRIT(b, 3), PUPS_TRIT(b, 4), 0, 0, 0
+#define PUPS_L64(b) \
+    PUPS_L8(b),        PUPS_L8((b) + 1),  PUPS_L8((b) + 2),  PUPS_L8((b) + 3),  \
+    PUPS_L8((b) + 4),  PUPS_L8((b) + 5),  PUPS_L8((b) + 6),  PUPS_L8((b) + 7),  \
+    PUPS_L8((b) + 8),  PUPS_L8((b) + 9),  PUPS_L8((b) + 10), PUPS_L8((b) + 11), \
+    PUPS_L8((b) + 12), PUPS_L8((b) + 13), PUPS_L8((b) + 14), PUPS_L8((b) + 15), \
+    PUPS_L8((b) + 16), PUPS_L8((b) + 17), PUPS_L8((b) + 18), PUPS_L8((b) + 19), \
+    PUPS_L8((b) + 20), PUPS_L8((b) + 21), PUPS_L8((b) + 22), PUPS_L8((b) + 23), \
+    PUPS_L8((b) + 24), PUPS_L8((b) + 25), PUPS_L8((b) + 26), PUPS_L8((b) + 27), \
+    PUPS_L8((b) + 28), PUPS_L8((b) + 29), PUPS_L8((b) + 30), PUPS_L8((b) + 31), \
+    PUPS_L8((b) + 32), PUPS_L8((b) + 33), PUPS_L8((b) + 34), PUPS_L8((b) + 35), \
+    PUPS_L8((b) + 36), PUPS_L8((b) + 37), PUPS_L8((b) + 38), PUPS_L8((b) + 39), \
+    PUPS_L8((b) + 40), PUPS_L8((b) + 41), PUPS_L8((b) + 42), PUPS_L8((b) + 43), \
+    PUPS_L8((b) + 44), PUPS_L8((b) + 45), PUPS_L8((b) + 46), PUPS_L8((b) + 47), \
+    PUPS_L8((b) + 48), PUPS_L8((b) + 49), PUPS_L8((b) + 50), PUPS_L8((b) + 51), \
+    PUPS_L8((b) + 52), PUPS_L8((b) + 53), PUPS_L8((b) + 54), PUPS_L8((b) + 55), \
+    PUPS_L8((b) + 56), PUPS_L8((b) + 57), PUPS_L8((b) + 58), PUPS_L8((b) + 59), \
+    PUPS_L8((b) + 60), PUPS_L8((b) + 61), PUPS_L8((b) + 62), PUPS_L8((b) + 63)
+#define PUPS_L256(b) PUPS_L64(b), PUPS_L64((b) + 64), PUPS_L64((b) + 128), PUPS_L64((b) + 192)
+
+#if defined(__AVX2__)
+static const uint8_t pups_trit_lut[256 * 8] = { PUPS_L256(0) };
+#endif
+
+void ggml_vec_dot_pups_e_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+#if defined(__AVX2__)
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+
+    const int nb = n / 256;
+
+    const block_pups_e * GGML_RESTRICT x = vx;
+    const block_q8_K *   GGML_RESTRICT y = vy;
+
+    // the step of a group by code and by count of nonzero trits, as the generic kernel computes
+    // it (the levels are set by the model loader; without them every step is 1)
+    static const float zero_levels[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    const float * levels = ggml_pups_levels_data();
+    if (levels == NULL) {
+        levels = zero_levels;
+    }
+    float steps[20];
+    for (int c = 0; c < 4; ++c) {
+        for (int u = 0; u < 5; ++u) {
+            const float su = sqrtf((float) (u > 0 ? u : 1));
+            const float step = 1.0f + levels[c] / su;
+            steps[5 * c + u] = step < 0.125f ? 0.125f : (step > 2.0f ? 2.0f : step);
+        }
+    }
+
+    const __m256i one8  = _mm256_set1_epi8(1);
+    const __m256i one16 = _mm256_set1_epi16(1);
+    const __m256i three = _mm256_set1_epi32(3);
+    const __m256i five  = _mm256_set1_epi32(5);
+    const __m256i code_shifts = _mm256_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14);
+
+    float sumf = 0.0f;
+
+    for (int i = 0; i < nb; ++i) {
+        const float d = GGML_CPU_FP16_TO_FP32(x[i].d);
+
+        // the 256 trits of the block as trit + 1, one byte per value
+        uint8_t t[256];
+        for (int b = 0; b < 51; ++b) {
+            memcpy(t + 5 * b, pups_trit_lut + 8 * x[i].qs[b], 5);
+        }
+        t[255] = pups_trit_lut[8 * x[i].qs[51]];
+
+        __m256 acc = _mm256_setzero_ps();
+
+        // 8 groups of 4 values at a time
+        for (int k = 0; k < 8; ++k) {
+            const __m256i t8 = _mm256_loadu_si256((const __m256i *) (t + 32 * k));
+            const __m256i y8 = _mm256_loadu_si256((const __m256i *) (y[i].qs + 32 * k));
+            const __m256i nz8 = _mm256_abs_epi8(_mm256_sub_epi8(t8, one8)); // 1 where the trit is not 0
+
+            // sums over each group of 4 values: (trit + 1) * y, y, and the count of nonzero trits
+            const __m256i a = _mm256_madd_epi16(_mm256_maddubs_epi16(t8, y8), one16);
+            const __m256i b = _mm256_madd_epi16(_mm256_maddubs_epi16(one8, y8), one16);
+            const __m256i u = _mm256_madd_epi16(_mm256_maddubs_epi16(nz8, one8), one16);
+            const __m256i g = _mm256_sub_epi32(a, b); // sum of trit * y
+
+            // the 2-bit code of each of the 8 groups is in two bytes of steps
+            const uint32_t two = (uint32_t) x[i].steps[2 * k] | ((uint32_t) x[i].steps[2 * k + 1] << 8);
+            const __m256i code = _mm256_and_si256(_mm256_srlv_epi32(_mm256_set1_epi32((int) two), code_shifts), three);
+            const __m256i index = _mm256_add_epi32(_mm256_mullo_epi32(code, five), u);
+            const __m256 step = _mm256_i32gather_ps(steps, index, 4);
+
+            acc = _mm256_add_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(g), step), acc);
+        }
+
+        sumf += hsum_float_8(acc) * (d * y[i].d);
+    }
+
+    *s = sumf;
+#else
+    ggml_vec_dot_pups_e_q8_K_generic(n, s, bs, vx, bx, vy, by, nrc);
+#endif
+}
+
+#undef PUPS_L256
+#undef PUPS_L64
+#undef PUPS_L8
+#undef PUPS_TRIT
+#undef PUPS_POW3

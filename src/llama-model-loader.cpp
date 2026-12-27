@@ -42,6 +42,7 @@ const char * llama_ftype_name(llama_ftype ftype) {
         case LLAMA_FTYPE_MOSTLY_Q1_0:      name = LLAMA_FTYPE_PREFIX "Q1_0"; break;
         case LLAMA_FTYPE_MOSTLY_Q2_0:      name = LLAMA_FTYPE_PREFIX "Q2_0"; break;
         case LLAMA_FTYPE_MOSTLY_F8_E4M3:   name = LLAMA_FTYPE_PREFIX "F8_E4M3"; break;
+        case LLAMA_FTYPE_MOSTLY_PUPS_E:    name = LLAMA_FTYPE_PREFIX "PUPS_E"; break; // cluaiz: fork-only, see CLUAIZ_PATCHES.md
         case LLAMA_FTYPE_MOSTLY_Q4_0:      name = LLAMA_FTYPE_PREFIX "Q4_0"; break;
         case LLAMA_FTYPE_MOSTLY_Q4_1:      name = LLAMA_FTYPE_PREFIX "Q4_1"; break;
         case LLAMA_FTYPE_MOSTLY_Q5_0:      name = LLAMA_FTYPE_PREFIX "Q5_0"; break;
@@ -418,6 +419,7 @@ namespace GGUFMeta {
     template bool llama_model_loader::get_arr<std::array<uint32_t, LLAMA_MAX_LAYERS>>(enum llm_kv kid, std::array<uint32_t, LLAMA_MAX_LAYERS> & result, bool required);
     template bool llama_model_loader::get_arr<std::vector<uint32_t>>(enum llm_kv kid, std::vector<uint32_t> & result, bool required);
     template bool llama_model_loader::get_arr<std::vector<uint64_t>>(enum llm_kv kid, std::vector<uint64_t> & result, bool required);
+    template bool llama_model_loader::get_arr<std::vector<float>>(enum llm_kv kid, std::vector<float> & result, bool required); // cluaiz: for pups.levels, see CLUAIZ_PATCHES.md
     template bool llama_model_loader::get_arr<std::array<uint64_t, LLAMA_MAX_PLE_NGRAM>>(enum llm_kv kid, std::array<uint64_t, LLAMA_MAX_PLE_NGRAM> & result, bool required);
     template bool llama_model_loader::get_arr<std::array<uint64_t, LLAMA_MAX_PLE_HEADS>>(enum llm_kv kid, std::array<uint64_t, LLAMA_MAX_PLE_HEADS> & result, bool required);
 
@@ -1255,6 +1257,12 @@ struct ggml_tensor * llama_model_loader::create_tensor(
                 return nullptr;
             }
             throw std::runtime_error(format("missing tensor '%s'", tn.str().c_str()));
+        }
+
+        // cluaiz: the step levels are not stored in the blocks, so a pups tensor without them would decode wrongly, see CLUAIZ_PATCHES.md
+        if ((t_meta->type == GGML_TYPE_PUPS_E || t_meta->type == GGML_TYPE_PUPS_L) && !ggml_pups_levels_set()) {
+            throw std::runtime_error(format("tensor '%s' has type %s, but no pups.levels were set",
+                tn.str().c_str(), ggml_type_name(t_meta->type)));
         }
 
         // some models use the token embedding tensor as the output, but since these are used in different layers and with different ops

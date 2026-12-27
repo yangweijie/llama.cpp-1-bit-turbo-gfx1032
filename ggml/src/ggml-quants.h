@@ -67,6 +67,12 @@ GGML_API void dequantize_row_q8_K(const block_q8_K * GGML_RESTRICT x, float * GG
 GGML_API void dequantize_row_tq1_0(const block_tq1_0 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
 GGML_API void dequantize_row_tq2_0(const block_tq2_0 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
 
+// Pack-of-Pups ternary types; the step levels come from ggml_pups_set_levels() (cluaiz: fork-only, see CLUAIZ_PATCHES.md)
+GGML_API void dequantize_row_pups_e(const block_pups_e * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
+GGML_API void dequantize_row_pups_l(const block_pups_l * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
+// levels set by ggml_pups_set_levels(), NULL when none are set
+GGML_API const float * ggml_pups_levels_data(void);
+
 GGML_API void dequantize_row_iq2_xxs(const block_iq2_xxs * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
 GGML_API void dequantize_row_iq2_xs (const block_iq2_xs  * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
 GGML_API void dequantize_row_iq2_s  (const block_iq2_s   * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);

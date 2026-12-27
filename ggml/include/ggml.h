@@ -260,7 +260,9 @@ extern "C" {
         GGML_TYPE_Q1_0    = 41,
         GGML_TYPE_Q2_0    = 42,
         GGML_TYPE_F8_E4M3 = 43,
-        GGML_TYPE_COUNT   = 44,
+        GGML_TYPE_PUPS_E  = 44, // cluaiz: ternary experts of a Pack-of-Pups pack, CPU only, see CLUAIZ_PATCHES.md
+        GGML_TYPE_PUPS_L  = 45, // cluaiz: ternary row-lookup table of a Pack-of-Pups pack, CPU only, see CLUAIZ_PATCHES.md
+        GGML_TYPE_COUNT   = 46,
     };
 
     // [TAG_GGML_PREC]
@@ -608,6 +610,15 @@ extern "C" {
 
     GGML_API bool    ggml_is_quantized(enum ggml_type type);
     GGML_API bool    ggml_needs_scale(enum ggml_type type);
+
+    // cluaiz: Pack-of-Pups ternary types, see CLUAIZ_PATCHES.md
+    // Pack-of-Pups ternary types (pups_e, pups_l): the 2-bit step levels are one process-wide table,
+    // because they are not stored in the blocks. Set them before the first tensor of these types is used.
+    // Returns true when the levels are now set (same values again is fine), false when other levels are
+    // already set; the first levels are kept in that case.
+    GGML_API bool    ggml_pups_set_levels(const float levels[4]);
+    // true when ggml_pups_set_levels() succeeded at least once in this process
+    GGML_API bool    ggml_pups_levels_set(void);
 
     // TODO: temporary until model loading of ggml examples is refactored
     GGML_API enum ggml_type ggml_ftype_to_ggml_type(enum ggml_ftype ftype);

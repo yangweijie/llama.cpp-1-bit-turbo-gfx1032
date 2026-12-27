@@ -288,6 +288,25 @@ typedef struct {
 static_assert(sizeof(block_tq2_0) == sizeof(ggml_half) + QK_K / 4, "wrong tq2_0 block size/padding");
 
 //
+// Pack-of-Pups ternary quantization (cluaiz: fork-only, see CLUAIZ_PATCHES.md)
+//
+
+// 256 values per block, 64 groups of 4 values with one 2-bit step code each
+typedef struct {
+    ggml_half d;        // scale, one per block
+    uint8_t  qs[52];    // 256 trits, 5 per byte, low digit first; byte 51 uses one digit
+    uint8_t  steps[16]; // 64 two-bit step codes, 4 per byte, low code first
+} block_pups_e;
+static_assert(sizeof(block_pups_e) == 70, "wrong pups_e block size/padding");
+
+// 128 values per block, row lookup table
+typedef struct {
+    ggml_half d;        // scale, one per block
+    uint8_t  qs[26];    // 128 trits, 5 per byte, low digit first; byte 25 uses three digits
+} block_pups_l;
+static_assert(sizeof(block_pups_l) == 28, "wrong pups_l block size/padding");
+
+//
 // Super-block quantization structures
 //
 

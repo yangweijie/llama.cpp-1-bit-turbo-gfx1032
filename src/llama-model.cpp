@@ -1596,6 +1596,18 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
 
     load_hparams_hadamard(ml);
 
+    {   // cluaiz: Pack-of-Pups step levels, one process-wide table, see CLUAIZ_PATCHES.md
+        std::vector<float> pups_levels;
+        if (ml.get_arr(LLM_KV_PUPS_LEVELS, pups_levels, false)) {
+            if (pups_levels.size() != 4) {
+                throw std::runtime_error(format("pups.levels: expected 4 values, got %zu", pups_levels.size()));
+            }
+            if (!ggml_pups_set_levels(pups_levels.data())) {
+                throw std::runtime_error("pups: a second model with different levels in one process is not supported");
+            }
+        }
+    }
+
     // get general kv
     ml.get_key(LLM_KV_GENERAL_NAME, name, false);
 
@@ -2261,6 +2273,7 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
             case LLM_ARCH_QWEN35:
             case LLM_ARCH_QWEN35MOE:
             case LLM_ARCH_QWEN3NEXT:
+            case LLM_ARCH_QWEN4EXP: // cluaiz: Pack-of-Pups MoE, see CLUAIZ_PATCHES.md
                 break;
             default:
                 throw std::runtime_error(format(

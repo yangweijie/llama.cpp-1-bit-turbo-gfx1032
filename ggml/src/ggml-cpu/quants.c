@@ -610,6 +610,51 @@ void ggml_vec_dot_tq2_0_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, 
     *s = sumf;
 }
 
+// cluaiz: fork-only, see CLUAIZ_PATCHES.md
+void ggml_vec_dot_pups_e_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+
+    const block_pups_e * GGML_RESTRICT x = vx;
+    const block_q8_K   * GGML_RESTRICT y = vy;
+
+    const int nb = n / 256;
+    static const float zero_levels[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    static const uint8_t pow3[5] = { 1, 3, 9, 27, 81 };
+    // levels are set by the model loader; without them the step is 1 for every code
+    const float * levels = ggml_pups_levels_data();
+    if (levels == NULL) {
+        levels = zero_levels;
+    }
+
+    float sumf = 0.0f;
+
+    for (int i = 0; i < nb; ++i) {
+        const float d = GGML_CPU_FP16_TO_FP32(x[i].d);
+
+        for (int g = 0; g < 64; ++g) {
+            int sum = 0;
+            int used = 0;
+            for (int m = 0; m < 4; ++m) {
+                const int j = 4*g + m;
+                const int trit = (int) ((x[i].qs[j/5] / pow3[j % 5]) % 3) - 1;
+                used += trit != 0;
+                sum += trit * y[i].qs[j];
+            }
+            const int code = (x[i].steps[g/4] >> (2*(g % 4))) & 3;
+            const float su = sqrtf((float) (used > 0 ? used : 1));
+            float step = 1.0f + levels[code] / su;
+            step = step < 0.125f ? 0.125f : (step > 2.0f ? 2.0f : step);
+            sumf += (float) sum * (d * step) * y[i].d;
+        }
+    }
+
+    *s = sumf;
+}
+
 void ggml_vec_dot_q2_K_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
     assert(nrc == 1);
     UNUSED(nrc);

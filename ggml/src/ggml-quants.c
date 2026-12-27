@@ -2499,6 +2499,76 @@ void dequantize_row_tq2_0(const block_tq2_0 * GGML_RESTRICT x, float * GGML_REST
     }
 }
 
+// ====================== Pack-of-Pups ternary (cluaiz: fork-only, see CLUAIZ_PATCHES.md)
+
+static float g_pups_levels[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+static bool  g_pups_levels_set = false;
+
+bool ggml_pups_set_levels(const float levels[4]) {
+    if (!g_pups_levels_set) {
+        memcpy(g_pups_levels, levels, sizeof(g_pups_levels));
+        g_pups_levels_set = true;
+        return true;
+    }
+    return memcmp(g_pups_levels, levels, sizeof(g_pups_levels)) == 0;
+}
+
+bool ggml_pups_levels_set(void) {
+    return g_pups_levels_set;
+}
+
+const float * ggml_pups_levels_data(void) {
+    return g_pups_levels_set ? g_pups_levels : NULL;
+}
+
+// trit of value i: five base-3 digits per byte, lowest digit first, digit - 1
+static inline int pups_trit(const uint8_t * qs, int i) {
+    static const uint8_t pow3[5] = { 1, 3, 9, 27, 81 };
+    return (int) ((qs[i/5] / pow3[i % 5]) % 3) - 1;
+}
+
+static inline float pups_step(const float * levels, int code, int used) {
+    const float su = sqrtf((float) (used > 0 ? used : 1));
+    const float step = 1.0f + levels[code] / su;
+    return step < 0.125f ? 0.125f : (step > 2.0f ? 2.0f : step);
+}
+
+void dequantize_row_pups_e(const block_pups_e * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % 256 == 0);
+    const int64_t nb = k / 256;
+
+    for (int64_t i = 0; i < nb; ++i) {
+        const float d = GGML_FP16_TO_FP32(x[i].d);
+        for (int g = 0; g < 64; ++g) {
+            int trit[4];
+            int used = 0;
+            for (int m = 0; m < 4; ++m) {
+                trit[m] = pups_trit(x[i].qs, 4*g + m);
+                used += trit[m] != 0;
+            }
+            const int code = (x[i].steps[g/4] >> (2*(g % 4))) & 3;
+            const float s = d * pups_step(g_pups_levels, code, used);
+            for (int m = 0; m < 4; ++m) {
+                y[4*g + m] = (float) trit[m] * s;
+            }
+        }
+        y += 256;
+    }
+}
+
+void dequantize_row_pups_l(const block_pups_l * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % 128 == 0);
+    const int64_t nb = k / 128;
+
+    for (int64_t i = 0; i < nb; ++i) {
+        const float d = fmaxf(GGML_FP16_TO_FP32(x[i].d), 1e-8f);
+        for (int j = 0; j < 128; ++j) {
+            y[j] = (float) pups_trit(x[i].qs, j) * d;
+        }
+        y += 128;
+    }
+}
+
 // ====================== "True" 2-bit (de)-quantization
 
 void dequantize_row_iq2_xxs(const block_iq2_xxs * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
@@ -5708,6 +5778,15 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
         case GGML_TYPE_TQ2_0:
             {
                 VALIDATE_ROW_DATA_D_F16_IMPL(block_tq2_0, data, nb);
+            } break;
+        // cluaiz: fork-only types, see CLUAIZ_PATCHES.md
+        case GGML_TYPE_PUPS_E:
+            {
+                VALIDATE_ROW_DATA_D_F16_IMPL(block_pups_e, data, nb);
+            } break;
+        case GGML_TYPE_PUPS_L:
+            {
+                VALIDATE_ROW_DATA_D_F16_IMPL(block_pups_l, data, nb);
             } break;
         case GGML_TYPE_IQ1_S:
             {

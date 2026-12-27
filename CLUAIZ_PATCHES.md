@@ -199,3 +199,67 @@ in `src/llama-model.cpp`), and its `lazy_mode` marks only tensors the architectu
 3. Build (`cargo build -p cmd`); the guard fails the configure step if the call is gone.
 4. Live check: a load with `CLUAIZ_LAZY_HOST_WEIGHTS=on` and a model larger than free RAM prints the log line
    above with a non-zero MiB (`engine/llama/README.md`).
+## 4. Pack-of-Pups ternary types (`pups_e`, `pups_l`)
+
+What it does: adds two quantized types to the fork's ggml for the ternary weights of a Pack-of-Pups pack
+(`format: pack-of-pups`, version 2). `GGML_TYPE_PUPS_E = 44` holds expert rows: 256 values per block in 70
+bytes (fp16 scale, 52 bytes of base-3 trits, 16 bytes of 2-bit step codes, four values per code).
+`GGML_TYPE_PUPS_L = 45` holds rows of the row-lookup table: 128 values per block in 28 bytes (fp16 scale, 26
+bytes of trits). Both types are CPU only. `pups_e` has a dot product against Q8_K for `MUL_MAT` and
+`MUL_MAT_ID`; `pups_l` has no dot product and is read by `GET_ROWS` only, and the CPU backend refuses
+`MUL_MAT` on it.
+
+The 2-bit step levels are not stored in the blocks, so they are one process-wide table.
+`ggml_pups_set_levels(levels[4])` keeps the first values and returns false for different ones,
+`ggml_pups_levels_set()` reports whether they are set, `ggml_pups_levels_data()` returns them (NULL before).
+The loader reads the optional F32[4] key `pups.levels` in `load_hparams`, and `create_tensor` refuses a
+`pups_e`/`pups_l` tensor while no levels are set. The file type is `LLAMA_FTYPE_MOSTLY_PUPS_E = 43`
+(`llama_ftype_name` prints `(guessed) PUPS_E`). `LLM_ARCH_QWEN4EXP` is added to the architectures that accept
+`prism.hadamard` folded weights, because the expert matmuls go through `build_lora_mm_id`.
+
+Speed of the dot product (2026-12-27, MSVC 19.44, one thread, rows of 2048 values, random blocks, the same
+benchmark against two builds of this tree): the generic kernel ran 200,000 dots in 1.115 s (0.37 GMAC/s); the
+AVX2 kernel of `arch/x86/quants.c` ran them in 0.059 s (6.92 GMAC/s), 19x faster. `q8_0 x q8_0` in the same
+AVX2 build was 35.5 GMAC/s. `test-pups-quants` passes in both builds (baseline x64 and AVX2). On 3072 real
+expert blocks of the imported product the AVX2 kernel stayed within 6.0e-8 of the terms' size of a double
+reference (the generic kernel: 1.3e-7).
+
+| File | Kind | Change |
+|---|---|---|
+| `ggml/include/ggml.h` | upstream, 3 places | `GGML_TYPE_PUPS_E = 44`, `GGML_TYPE_PUPS_L = 45`, `GGML_TYPE_COUNT = 46` in `enum ggml_type`; `ggml_pups_set_levels` and `ggml_pups_levels_set` after `ggml_needs_scale` |
+| `ggml/src/ggml-common.h` | upstream, appended | `block_pups_e` (70 bytes) and `block_pups_l` (28 bytes) with their `static_assert`s, after `block_tq2_0` |
+| `ggml/src/ggml-quants.h` | upstream, appended | `dequantize_row_pups_e`, `dequantize_row_pups_l` and `ggml_pups_levels_data`, all `GGML_API` |
+| `ggml/src/ggml-quants.c` | upstream, appended | the levels table and its three functions, both dequantizers, the two cases in `ggml_validate_row_data` |
+| `ggml/src/ggml.c` | upstream, appended entries | `[GGML_TYPE_PUPS_E]` and `[GGML_TYPE_PUPS_L]` in `type_traits`: `to_float` set, `from_float_ref` NULL |
+| `ggml/src/ggml-cpu/ggml-cpu.c` | upstream, appended entries | both entries in `type_traits_cpu`: `pups_e` dots against Q8_K with nrows 1, `pups_l` has no dot |
+| `ggml/src/ggml-cpu/quants.h`, `ggml/src/ggml-cpu/quants.c` | upstream, appended | `ggml_vec_dot_pups_e_q8_K_generic` and its two declarations |
+| `ggml/src/ggml-cpu/arch/x86/quants.c` | upstream, appended | `ggml_vec_dot_pups_e_q8_K`: the AVX2 kernel, built from a constant trit table, a 20-float step table (4 codes x 5 counts of nonzero trits) and integer group sums in 32-bit lanes; a build without AVX2 calls the generic kernel. It differs from the generic kernel only in the order of its float additions (checked against the generic formula on random blocks, within 1e-5 of the terms' size). |
+| `ggml/src/ggml-cpu/arch-fallback.h` | upstream, 7 lines | `#define ggml_vec_dot_pups_e_q8_K_generic ggml_vec_dot_pups_e_q8_K` in every branch except x86: generic, arm, ppc, loongarch, riscv, s390x, wasm. The x86 branch has no line, because `arch/x86/quants.c` defines the function itself. |
+| `ggml/src/ggml-cpu/ops.cpp` | upstream, 2 lines | `case GGML_TYPE_PUPS_E:` and `case GGML_TYPE_PUPS_L:` in the quantized branch of `ggml_compute_forward_get_rows` |
+| `ggml/src/ggml-cpu/ggml-cpu.cpp` | upstream, 2 lines | `if (src0->type == GGML_TYPE_PUPS_L) return false;` inside the `GGML_OP_MUL_MAT` and `GGML_OP_MUL_MAT_ID` cases of `ggml_backend_cpu_device_supports_op`. It must stay inside the cases: `GET_ROWS` on `pups_l` has to pass, and `vec_dot == NULL` also holds for Q8_1, Q8_K and I32. |
+| `include/llama.h` | upstream, 1 line | `LLAMA_FTYPE_MOSTLY_PUPS_E = 43` |
+| `src/llama-arch.h`, `src/llama-arch.cpp` | upstream, 1 line each | `LLM_KV_PUPS_LEVELS` and the key `pups.levels` |
+| `src/llama-model-loader.cpp` | upstream, 3 places | the name in `llama_ftype_name`; `get_arr<std::vector<float>>` in the explicit instantiation list; the levels check in `create_tensor` (`buft_for_tensor`) |
+| `src/llama-model.cpp` | upstream, 2 places | the `pups.levels` read in `load_hparams` after `load_hparams_hadamard`; `LLM_ARCH_QWEN4EXP` in the `prism.hadamard` architecture list |
+| `tests/test-pups-quants.cpp` | new, fork only | sizes, the type table of 0..43, dequantization, the dot product, `GET_ROWS`, validation and the levels setter |
+| `tests/CMakeLists.txt` | upstream, 2 lines | the `test-pups-quants` target and ctest entry, inside the `NOT GGML_BACKEND_DL AND GGML_CPU` block |
+
+### Re-apply after an upstream merge
+
+1. If a table conflicts, keep upstream's rows and re-add the marked lines: `git grep -n "cluaiz:" -- ggml src include`.
+2. Keep the type ids 44 and 45. The Engine's `GGML_TYPE_COUNT` mirror and every GGUF the importer writes use them.
+3. Check that `type_traits` and `type_traits_cpu` have one entry per type. A missing entry has block size 0 and the CPU aborts on the first tensor.
+4. Check that the arch list in `load_hparams_hadamard` still has `LLM_ARCH_QWEN4EXP`, and that `load_hparams` still calls `load_hparams_hadamard` before the `pups.levels` read.
+5. Build and run the test (MSVC, CPU only, default shared libraries):
+
+   ```
+   cmake -S engine/llama/llama.cpp -B build/fork -DLLAMA_BUILD_TESTS=ON -DLLAMA_BUILD_EXAMPLES=OFF \
+       -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_TOOLS=OFF -DGGML_CUDA=OFF -DGGML_NATIVE=OFF -DGGML_BACKEND_DL=OFF
+   cmake --build build/fork --target test-pups-quants --config Release -j 8
+   cmake --build build/fork --target llama --config Release -j 8
+   ```
+
+   The test prints `test-pups-quants: all checks passed` and exits 0. On 2026-12-27 the configure, both builds and
+   the run passed with MSVC 19.44; the build uses shared libraries (the default for a standalone checkout), so the
+   test also proves that `ggml-base.dll` exports `dequantize_row_pups_*` and `ggml_pups_*`.
+6. The Engine side (`engine/models/src/pups/`) writes the blocks and `pups.levels`; this patch only reads them.
