@@ -1,0 +1,184 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_8bit_storage : require
+
+#if USE_SUBGROUP_ADD || USE_SUBGROUP_ADD_NO_SHMEM
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#endif
+
+// cluaiz: multi-column MMVQ for PUPS_E prefill. count_experts.comp builds a compact list of
+// (expert, packed (token << 16) | slot) rows; one workgroup decodes a weight tile once and
+// reuses it for up to NUM_COLS columns belonging to that expert. NUM_COLS is defined by the shader generator.
+
+#define MMVQ
+#define B_TYPE block_q8_1_x4
+#define K_PER_ITER 32
+#define NUM_ROWS 1
+
+#include "mul_mat_vec_iface.glsl"
+
+layout (binding = 5) readonly buffer ROW_MAP { uint data_row_map[]; };
+
+layout (push_constant) uniform parameter
+{
+    uint ncols;           // K dimension
+    uint stride_a;        // expert stride in QUANT_K blocks
+    uint stride_b;        // slot stride in Q8_1 elements
+    uint stride_d;        // slot stride in output elements
+    uint batch_stride_b;  // token stride in Q8_1 elements
+    uint batch_stride_d;  // token stride in output elements
+    uint ne11;            // slots per token
+    uint row_ids_offset;
+    float pups_levels[4];
+} p;
+
+layout (constant_id = 0) const uint BLOCK_SIZE = 32;
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+int32_t cache_b_qs[K_PER_ITER / 4];
+vec2 cache_b_ds;
+
+#include "mul_mat_vecq_funcs.glsl"
+
+shared float tmpsh[NUM_COLS][BLOCK_SIZE];
+
+void iter(inout float temp[NUM_COLS], const uint first_row, const uint col,
+          const uint a_offset, const uint b_base[NUM_COLS], const uint valid_rows) {
+    // Hoist the expensive PUPS_E unpack once per row, then reuse it for every column in the tile.
+    const uint a_block_idx = (first_row * p.ncols + col) / QUANT_K_Q8_1 + a_offset;
+    const a_tile a = load_a_tile(a_block_idx, 0u);
+
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        if (j >= valid_rows) {
+            continue;
+        }
+        const uint b_block_idx = (b_base[j] + col) / QUANT_K_Q8_1;
+        const uint b_block_idx_outer = b_block_idx / 4;
+        const uint b_block_idx_inner = b_block_idx % 4;
+        cache_b_ds = vec2(data_b[b_block_idx_outer].ds[b_block_idx_inner]);
+        [[unroll]] for (uint q = 0; q < 8; ++q) {
+            cache_b_qs[q] = data_b[b_block_idx_outer].qs[b_block_idx_inner * 8 + q];
+        }
+        temp[j] += dot_a_tile(a);
+    }
+}
+
+void reduce_result(inout float temp[NUM_COLS], const uint d_base[NUM_COLS], const uint first_row, const uint valid_rows, const uint tid) {
+#if USE_SUBGROUP_ADD_NO_SHMEM
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        temp[j] = subgroupAdd(temp[j]);
+    }
+    if (tid == 0) {
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            if (j >= valid_rows) { continue; }
+            data_d[d_base[j] + first_row] = D_TYPE(temp[j]);
+        }
+    }
+#else
+#if USE_SUBGROUP_ADD
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        temp[j] = subgroupAdd(temp[j]);
+    }
+    if (gl_SubgroupInvocationID == 0) {
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            tmpsh[j][gl_SubgroupID] = temp[j];
+        }
+    }
+    barrier();
+    if (tid == 0) {
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            if (j >= valid_rows) { continue; }
+            float sum = 0.0;
+            [[unroll]] for (uint s = 0; s < gl_NumSubgroups; ++s) {
+                sum += tmpsh[j][s];
+            }
+            data_d[d_base[j] + first_row] = D_TYPE(sum);
+        }
+    }
+#else
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        tmpsh[j][tid] = temp[j];
+    }
+    barrier();
+    [[unroll]] for (uint s = BLOCK_SIZE / 2; s > 0; s >>= 1) {
+        if (tid < s) {
+            [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+                tmpsh[j][tid] += tmpsh[j][tid + s];
+            }
+        }
+        barrier();
+    }
+    if (tid == 0) {
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            if (j >= valid_rows) { continue; }
+            data_d[d_base[j] + first_row] = D_TYPE(tmpsh[j][0]);
+        }
+    }
+#endif
+#endif
+}
+
+void compute_outputs(const uint first_row) {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint tile = gl_WorkGroupID.y + gl_WorkGroupID.z * gl_NumWorkGroups.y;
+    if (tile >= data_row_map[0]) {
+        return;
+    }
+    const uint expert = data_row_map[1 + 2 * tile];
+    const uint valid_rows = min(NUM_COLS, data_row_map[2 + 2 * tile]);
+    const uint a_offset = expert * p.stride_a * (QUANT_K / QUANT_K_Q8_1);
+    const uint row_base = p.row_ids_offset + tile * NUM_COLS;
+
+    uint b_base[NUM_COLS];
+    uint d_base[NUM_COLS];
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        const uint row_id = (j < valid_rows) ? data_row_map[row_base + j] : 0u;
+        const uint tok = row_id >> 16;
+        const uint slot = row_id & 0xFFFFu;
+        b_base[j] = tok * p.batch_stride_b + (slot % p.ne11) * p.stride_b;
+        d_base[j] = tok * p.batch_stride_d + slot * p.stride_d;
+    }
+
+    float temp[NUM_COLS];
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        temp[j] = 0.0;
+    }
+
+    const uint col_stride = K_PER_ITER * BLOCK_SIZE;
+    uint num_iters = p.ncols / col_stride;
+    if (num_iters * col_stride + K_PER_ITER * tid < p.ncols) {
+        num_iters++;
+    }
+
+    uint col = tid * K_PER_ITER;
+    while (num_iters >= 4) {
+        [[unroll]] for (uint k = 0; k < 4; ++k) {
+            iter(temp, first_row, col, a_offset, b_base, valid_rows);
+            col += col_stride;
+        }
+        num_iters -= 4;
+    }
+    if (num_iters >= 2) {
+        iter(temp, first_row, col, a_offset, b_base, valid_rows);
+        col += col_stride;
+        iter(temp, first_row, col, a_offset, b_base, valid_rows);
+        col += col_stride;
+        num_iters -= 2;
+    }
+    if (num_iters > 0) {
+        iter(temp, first_row, col, a_offset, b_base, valid_rows);
+    }
+
+    reduce_result(temp, d_base, first_row, valid_rows, tid);
+}
+
+void main() {
+    const uint first_row = NUM_ROWS * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);
+    if (first_row < p.stride_d) {
+        compute_outputs(first_row);
+    }
+}

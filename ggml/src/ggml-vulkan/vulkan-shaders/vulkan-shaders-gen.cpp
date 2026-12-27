@@ -1287,6 +1287,13 @@ void process_shaders() {
         string_to_spv("mul_mat_vec_id_" + tname + "_q8_1_f32", "mul_mat_vecq.comp", merge_maps(pups_base_dict, {{"MUL_MAT_ID", "1"}, {data_a_key, "1"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV2", "vec2"}, {"ACC_TYPE", "float"}}));
         string_to_spv("mul_mat_vec_id_" + tname + "_q8_1_f32_subgroup", "mul_mat_vecq.comp", merge_maps(pups_base_dict, {{"MUL_MAT_ID", "1"}, {data_a_key, "1"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV2", "vec2"}, {"ACC_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}}));
         string_to_spv("mul_mat_vec_id_" + tname + "_q8_1_f32_subgroup_no_shmem", "mul_mat_vecq.comp", merge_maps(pups_base_dict, {{"MUL_MAT_ID", "1"}, {data_a_key, "1"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV2", "vec2"}, {"ACC_TYPE", "float"}, {"USE_SUBGROUP_ADD_NO_SHMEM", "1"}}));
+        // cluaiz: compact multi-column MMVQ for prefill; (token, slot) rows are grouped by expert
+        for (const std::string & nc : {"2", "4"}) {
+            const auto c_dict = merge_maps(pups_base_dict, {{data_a_key, "1"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV2", "vec2"}, {"NUM_COLS", nc}});
+            string_to_spv("mul_mat_vec_id_" + tname + "_c" + nc + "_q8_1_f32", "mul_mat_vec_id_pups_e_c.comp", c_dict);
+            string_to_spv("mul_mat_vec_id_" + tname + "_c" + nc + "_q8_1_f32_subgroup", "mul_mat_vec_id_pups_e_c.comp", merge_maps(c_dict, {{"USE_SUBGROUP_ADD", "1"}}));
+            string_to_spv("mul_mat_vec_id_" + tname + "_c" + nc + "_q8_1_f32_subgroup_no_shmem", "mul_mat_vec_id_pups_e_c.comp", merge_maps(c_dict, {{"USE_SUBGROUP_ADD_NO_SHMEM", "1"}}));
+        }
     }
 #endif
 
@@ -1441,9 +1448,21 @@ void write_output_files() {
         const std::string tname = "pups_e";
         hdr << "extern const void * arr_dmmv_id_" << tname << "_q8_1_f32_data[3];\n";
         hdr << "extern const uint64_t arr_dmmv_id_" << tname << "_q8_1_f32_len[3];\n";
+        for (const std::string & nc : {"2", "4"}) {
+            const std::string aname = "arr_dmmv_id_" + tname + "_c" + nc + "_q8_1_f32";
+            hdr << "extern const void * " << aname << "_data[3];\n";
+            hdr << "extern const uint64_t " << aname << "_len[3];\n";
+        }
         if (basename(input_filepath) == "mul_mat_vec.comp") {
             src << "const void * arr_dmmv_id_" << tname << "_q8_1_f32_data[3] = {mul_mat_vec_id_" << tname << "_q8_1_f32_data, mul_mat_vec_id_" << tname << "_q8_1_f32_subgroup_data, mul_mat_vec_id_" << tname << "_q8_1_f32_subgroup_no_shmem_data};\n";
             src << "const uint64_t arr_dmmv_id_" << tname << "_q8_1_f32_len[3] =  {mul_mat_vec_id_" << tname << "_q8_1_f32_len,  mul_mat_vec_id_" << tname << "_q8_1_f32_subgroup_len, mul_mat_vec_id_" << tname << "_q8_1_f32_subgroup_no_shmem_len};\n";
+            // cluaiz: compact multi-column variants for PUPS_E prefill
+            for (const std::string & nc : {"2", "4"}) {
+                const std::string sname = "mul_mat_vec_id_" + tname + "_c" + nc + "_q8_1_f32";
+                const std::string aname = "arr_dmmv_id_" + tname + "_c" + nc + "_q8_1_f32";
+                src << "const void * " << aname << "_data[3] = {" << sname << "_data, " << sname << "_subgroup_data, " << sname << "_subgroup_no_shmem_data};\n";
+                src << "const uint64_t " << aname << "_len[3] =  {" << sname << "_len,  " << sname << "_subgroup_len, " << sname << "_subgroup_no_shmem_len};\n";
+            }
         }
     }
 #endif

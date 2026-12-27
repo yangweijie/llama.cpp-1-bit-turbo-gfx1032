@@ -127,6 +127,19 @@ struct vk_mat_vec_id_push_constants {
     float pups_levels[4];
 };
 
+// cluaiz: compact multi-column MMVQ for PUPS_E prefill (data_row_map from count_experts.comp)
+struct vk_mat_vec_id_pups_e_c_push_constants {
+    uint32_t ncols;           // K dimension
+    uint32_t stride_a;        // expert stride in QUANT_K blocks
+    uint32_t stride_b;        // slot stride in Q8_1 elements
+    uint32_t stride_d;        // slot stride in output elements
+    uint32_t batch_stride_b;  // token stride in Q8_1 elements
+    uint32_t batch_stride_d;  // token stride in output elements
+    uint32_t ne11;            // slots per token
+    uint32_t row_ids_offset;
+    float pups_levels[4];
+};
+
 struct vk_flash_attn_push_constants {
     uint32_t N;
     uint32_t KV;

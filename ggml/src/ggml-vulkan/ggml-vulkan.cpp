@@ -3687,6 +3687,15 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_q8_1_f32[w][GGML_TYPE_Q4_0], "mul_mat_vec_id_q4_0_q8_1_f32", arr_dmmv_id_q4_0_q8_1_f32_len[reduc], arr_dmmv_id_q4_0_q8_1_f32_data[reduc], "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_id(1*rm_stdq_int), 1, 1}, {wg_size_subgroup_int, rm_id(1*rm_stdq_int)}, 1, true, use_subgroups, subgroup_size_int);
             // cluaiz: fork-only ternary experts, see CLUAIZ_PATCHES.md (patch 5)
             ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_q8_1_f32[w][GGML_TYPE_PUPS_E], "mul_mat_vec_id_pups_e_q8_1_f32", arr_dmmv_id_pups_e_q8_1_f32_len[reduc], arr_dmmv_id_pups_e_q8_1_f32_data[reduc], "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_id(1*rm_stdq_int), 1, 1}, {wg_size_subgroup_int, rm_id(1*rm_stdq_int)}, 1, true, use_subgroups, subgroup_size_int);
+            // cluaiz: compact multi-column MMVQ for PUPS_E prefill (NUM_COLS = 2/4)
+            ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_pups_e_c[reduc][0], "mul_mat_vec_id_pups_e_c2_q8_1_f32",
+                arr_dmmv_id_pups_e_c2_q8_1_f32_len[reduc], arr_dmmv_id_pups_e_c2_q8_1_f32_data[reduc], "main",
+                mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_pups_e_c_push_constants),
+                {1, 1, 1}, {wg_size_subgroup_int}, 1, true, use_subgroups, subgroup_size_int);
+            ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_pups_e_c[reduc][1], "mul_mat_vec_id_pups_e_c4_q8_1_f32",
+                arr_dmmv_id_pups_e_c4_q8_1_f32_len[reduc], arr_dmmv_id_pups_e_c4_q8_1_f32_data[reduc], "main",
+                mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_pups_e_c_push_constants),
+                {1, 1, 1}, {wg_size_subgroup_int}, 1, true, use_subgroups, subgroup_size_int);
             ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_q8_1_f32[w][GGML_TYPE_Q4_1], "mul_mat_vec_id_q4_1_q8_1_f32", arr_dmmv_id_q4_1_q8_1_f32_len[reduc], arr_dmmv_id_q4_1_q8_1_f32_data[reduc], "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_id(1*rm_stdq_int), 1, 1}, {wg_size_subgroup_int, rm_id(1*rm_stdq_int)}, 1, true, use_subgroups, subgroup_size_int);
             ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_q8_1_f32[w][GGML_TYPE_Q5_0], "mul_mat_vec_id_q5_0_q8_1_f32", arr_dmmv_id_q5_0_q8_1_f32_len[reduc], arr_dmmv_id_q5_0_q8_1_f32_data[reduc], "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_id(1*rm_stdq_int), 1, 1}, {wg_size_subgroup_int, rm_id(1*rm_stdq_int)}, 1, true, use_subgroups, subgroup_size_int);
             ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_q8_1_f32[w][GGML_TYPE_Q5_1], "mul_mat_vec_id_q5_1_q8_1_f32", arr_dmmv_id_q5_1_q8_1_f32_len[reduc], arr_dmmv_id_q5_1_q8_1_f32_data[reduc], "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_id(1*rm_stdq_int), 1, 1}, {wg_size_subgroup_int, rm_id(1*rm_stdq_int)}, 1, true, use_subgroups, subgroup_size_int);
@@ -9035,6 +9044,82 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
     ctx->prealloc_split_k_need_sync = true;
 }
 
+// cluaiz: compact multi-column MMVQ for PUPS_E prefill. count_experts.comp groups (token, slot)
+// rows by expert into data_row_map; each workgroup decodes one weight tile once for NUM_COLS columns.
+static void ggml_vk_mul_mat_vec_id_pups_e_c(
+        ggml_backend_vk_context * ctx, vk_context& subctx,
+        const ggml_tensor * src0, const ggml_tensor * src1,
+        const ggml_tensor * ids, ggml_tensor * dst,
+        vk_subbuffer d_X, vk_subbuffer d_Y, vk_subbuffer d_D,
+        uint32_t groups_x) {
+    const uint32_t nc = 4;
+    const uint32_t ci = nc / 2 - 1;
+    const shader_reduction_mode reduc = ctx->device->subgroup_arithmetic ? SHADER_REDUCTION_MODE_SUBGROUP : SHADER_REDUCTION_MODE_SHMEM;
+    vk_pipeline pipeline = ctx->device->pipeline_dequant_mul_mat_vec_id_pups_e_c[reduc][ci];
+    GGML_ASSERT(pipeline != nullptr);
+
+    const uint32_t ne00 = (uint32_t)src0->ne[0];
+    const uint32_t ne01 = (uint32_t)src0->ne[1];
+    const uint32_t ne10 = (uint32_t)src1->ne[0];
+    const uint32_t ne11 = (uint32_t)src1->ne[1];
+    const uint32_t nei0 = (uint32_t)ids->ne[0];
+    const uint32_t nei1 = (uint32_t)ids->ne[1];
+    const uint32_t n_as = (uint32_t)src0->ne[2];
+    const uint32_t stride_a = ggml_vk_batch_stride(src0) / (uint32_t)ggml_blck_size(src0->type);
+
+    const uint64_t max_tiles = ggml_vk_mul_mat_id_max_tiles(n_as, nei0 * nei1, nc);
+    const uint64_t row_ids_offset = 1 + 2 * max_tiles;
+    const uint64_t row_map_words = row_ids_offset + max_tiles * nc;
+    const size_t expert_data_size = sizeof(uint32_t) * row_map_words;
+
+    vk_subbuffer d_ids = ggml_vk_tensor_subbuffer(ctx, ids, true);
+    if (ctx->prealloc_size_split_k < expert_data_size) {
+        ctx->prealloc_size_split_k = expert_data_size;
+        ggml_vk_preallocate_buffers(ctx, subctx);
+    }
+    vk_subbuffer expert_count_buf = { ctx->prealloc_split_k, 0, expert_data_size };
+    if (ctx->prealloc_split_k_need_sync) {
+        ggml_vk_sync_buffers(ctx, subctx);
+    }
+
+    vk_pipeline count_experts = ctx->device->pipeline_count_experts;
+    ggml_pipeline_request_descriptor_sets(ctx, count_experts, 1);
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+
+    {
+        vk_op_count_experts_push_constants pc = { nei0, nei1,
+            (uint32_t)(ids->nb[0] / ggml_type_size(ids->type)),
+            (uint32_t)(ids->nb[1] / ggml_type_size(ids->type)),
+            (uint32_t)(get_misalign_bytes(ctx, ids) / ggml_type_size(ids->type)),
+            n_as, 0, 0, nc, (uint32_t)row_ids_offset, ne01,
+            (uint32_t)(dst->nb[1] / sizeof(float)),
+            (uint32_t)(dst->nb[2] / sizeof(float)) };
+        init_pushconst_fastdiv(pc);
+        ggml_vk_dispatch_pipeline(ctx, subctx, count_experts,
+            { d_ids, expert_count_buf, vk_subbuffer{ d_D.buffer, d_D.offset, d_D.size } }, pc,
+            { 1, 1, 1 });
+    }
+    ggml_vk_sync_buffers(ctx, subctx);
+
+    const float * pups_levels = ggml_pups_levels_data();
+    const vk_mat_vec_id_pups_e_c_push_constants pc = {
+        ne00, stride_a, ne10, (uint32_t)(dst->nb[1] / sizeof(float)),
+        ne10 * ne11, (uint32_t)(dst->nb[2] / sizeof(float)),
+        ne11, (uint32_t)row_ids_offset,
+        { pups_levels ? pups_levels[0] : 0.0f,
+          pups_levels ? pups_levels[1] : 0.0f,
+          pups_levels ? pups_levels[2] : 0.0f,
+          pups_levels ? pups_levels[3] : 0.0f }
+    };
+    const uint32_t tiles_y = std::min((uint64_t)max_tiles, (uint64_t)ctx->device->properties.limits.maxComputeWorkGroupCount[1]);
+    const uint32_t tiles_z = (uint32_t)CEIL_DIV(max_tiles, tiles_y);
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+        { d_X, d_Y, d_D, d_D, d_D, expert_count_buf }, pc,
+        { groups_x, tiles_y, tiles_z });
+    ctx->prealloc_split_k_need_sync = true;
+    ctx->prealloc_y_need_sync = true;
+}
+
 static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx) {
     ggml_tensor * dst = cgraph->nodes[node_idx];
     ggml_tensor * src0 = dst->src[0];
@@ -9256,6 +9341,16 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
             fusion_flags |= MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE_2D;
         }
     }
+
+    // cluaiz: PUPS_E prefill uses the compact multi-column MMVQ kernel; decode stays on NUM_COLS=1.
+#if defined(GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT)
+    if (src0->type == GGML_TYPE_PUPS_E && quantize_y && !x_non_contig && !y_non_contig &&
+        fusion_flags == 0 && nei1 > 8) {
+        ggml_vk_mul_mat_vec_id_pups_e_c(ctx, subctx, src0, src1, ids, dst, d_X, d_Y, d_D,
+                                        groups_x);
+        return;
+    }
+#endif
 
     // Loop over the batch dimension
     // cluaiz: the ternary experts have no multi-column kernel yet, so they run this path for any
