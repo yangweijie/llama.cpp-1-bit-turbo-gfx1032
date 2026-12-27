@@ -1277,6 +1277,19 @@ void process_shaders() {
 
     string_to_spv("topk_moe_f32", "topk_moe.comp", {});
 
+    // cluaiz: the Pack-of-Pups ternary experts have one shader family, mul_mat_vec_id with Q8_1
+    // activations; their step levels come in the push constants (see CLUAIZ_PATCHES.md, patch 5)
+#if defined(GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT)
+    {
+        const std::map<std::string, std::string> pups_base_dict = {{"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV2", "vec2"}};
+        const std::string tname = "pups_e";
+        const std::string data_a_key = "DATA_A_PUPS_E";
+        string_to_spv("mul_mat_vec_id_" + tname + "_q8_1_f32", "mul_mat_vecq.comp", merge_maps(pups_base_dict, {{"MUL_MAT_ID", "1"}, {data_a_key, "1"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV2", "vec2"}, {"ACC_TYPE", "float"}}));
+        string_to_spv("mul_mat_vec_id_" + tname + "_q8_1_f32_subgroup", "mul_mat_vecq.comp", merge_maps(pups_base_dict, {{"MUL_MAT_ID", "1"}, {data_a_key, "1"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV2", "vec2"}, {"ACC_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}}));
+        string_to_spv("mul_mat_vec_id_" + tname + "_q8_1_f32_subgroup_no_shmem", "mul_mat_vecq.comp", merge_maps(pups_base_dict, {{"MUL_MAT_ID", "1"}, {data_a_key, "1"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV2", "vec2"}, {"ACC_TYPE", "float"}, {"USE_SUBGROUP_ADD_NO_SHMEM", "1"}}));
+    }
+#endif
+
     for (auto &c : compiles) {
         c.wait();
     }
@@ -1417,6 +1430,20 @@ void write_output_files() {
         if (basename(input_filepath) == "mul_mat_vec.comp") {
             src << "const void * arr_dmmv_id_"   << tname << "_f32_f32_ocp_data[3] = {mul_mat_vec_id_" << tname << "_f32_f32_ocp_data, mul_mat_vec_id_" << tname << "_f32_f32_ocp_subgroup_data, mul_mat_vec_id_" << tname << "_f32_f32_ocp_subgroup_no_shmem_data};\n";
             src << "const uint64_t arr_dmmv_id_" << tname << "_f32_f32_ocp_len[3] =  {mul_mat_vec_id_" << tname << "_f32_f32_ocp_len,  mul_mat_vec_id_" << tname << "_f32_f32_ocp_subgroup_len, mul_mat_vec_id_"  << tname << "_f32_f32_ocp_subgroup_no_shmem_len};\n";
+        }
+    }
+#endif
+
+    // cluaiz: the Pack-of-Pups ternary experts have one shader family, mul_mat_vec_id with Q8_1
+    // activations; their step levels come in the push constants (see CLUAIZ_PATCHES.md, patch 5)
+#if defined(GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT)
+    {
+        const std::string tname = "pups_e";
+        hdr << "extern const void * arr_dmmv_id_" << tname << "_q8_1_f32_data[3];\n";
+        hdr << "extern const uint64_t arr_dmmv_id_" << tname << "_q8_1_f32_len[3];\n";
+        if (basename(input_filepath) == "mul_mat_vec.comp") {
+            src << "const void * arr_dmmv_id_" << tname << "_q8_1_f32_data[3] = {mul_mat_vec_id_" << tname << "_q8_1_f32_data, mul_mat_vec_id_" << tname << "_q8_1_f32_subgroup_data, mul_mat_vec_id_" << tname << "_q8_1_f32_subgroup_no_shmem_data};\n";
+            src << "const uint64_t arr_dmmv_id_" << tname << "_q8_1_f32_len[3] =  {mul_mat_vec_id_" << tname << "_q8_1_f32_len,  mul_mat_vec_id_" << tname << "_q8_1_f32_subgroup_len, mul_mat_vec_id_" << tname << "_q8_1_f32_subgroup_no_shmem_len};\n";
         }
     }
 #endif

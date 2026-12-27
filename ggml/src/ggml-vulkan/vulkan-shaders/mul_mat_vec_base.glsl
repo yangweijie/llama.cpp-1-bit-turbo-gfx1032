@@ -38,6 +38,8 @@ layout (push_constant) uniform parameter
     uint broadcast2;
     uint broadcast3;
 #endif
+
+    float pups_levels[4];
 } p;
 
 #ifdef MUL_MAT_ID

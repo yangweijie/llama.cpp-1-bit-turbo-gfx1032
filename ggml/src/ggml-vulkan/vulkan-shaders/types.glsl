@@ -93,6 +93,25 @@ struct block_q4_0_packed16
 #define DATA_A_QUANT_LEGACY
 #endif
 
+#define QUANT_K_PUPS_E 256
+#define QUANT_R_PUPS_E 1
+
+// Pack-of-Pups ternary expert rows: fp16 scale, 52 bytes of base-3 trits (5 per byte, low digit
+// first), 16 bytes of 2-bit step codes (4 values per code); the step levels are push constants.
+struct block_pups_e
+{
+    float16_t d;
+    uint8_t qs[52];
+    uint8_t steps[16];
+};
+
+#if defined(DATA_A_PUPS_E)
+#define QUANT_K QUANT_K_PUPS_E
+#define QUANT_R QUANT_R_PUPS_E
+#define QUANT_AUXF 1
+#define A_TYPE block_pups_e
+#endif
+
 #define QUANT_K_Q4_1 32
 #define QUANT_R_Q4_1 2
 

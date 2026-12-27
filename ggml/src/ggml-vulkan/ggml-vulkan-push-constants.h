@@ -71,6 +71,8 @@ struct vk_mat_vec_push_constants {
     uint32_t ne12;
     uint32_t broadcast2;
     uint32_t broadcast3;
+    // Pack-of-Pups step levels (ggml_pups_levels_data), zero for every other weight type
+    float pups_levels[4];
 };
 
 struct vk_mat_vec_p021_push_constants {
@@ -121,6 +123,8 @@ struct vk_mat_vec_id_push_constants {
     uint32_t ne11;
     uint32_t expert_i1;
     uint32_t nbi1;
+    // Pack-of-Pups step levels (ggml_pups_levels_data), zero for every other weight type
+    float pups_levels[4];
 };
 
 struct vk_flash_attn_push_constants {

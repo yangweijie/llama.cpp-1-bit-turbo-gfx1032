@@ -681,6 +681,58 @@ FLOAT_TYPE dot_a_tile(const a_tile t) {
 }
 #endif
 
+#if defined(DATA_A_PUPS_E)
+// One 32-value chunk of a block: 8 groups of 4 values. Each group has its own 2-bit step code,
+// and the step is 1 + levels[code] / sqrt(number of nonzero trits), clamped to [0.125, 2].
+FLOAT_TYPE get_dm(uint ib) {
+    return FLOAT_TYPE(data_a[ib / 8].d);
+}
+
+// The dot needs cache_b_qs, which iter() loads after load_a_tile, so the trits stay packed here
+// and dot_a_tile does the integer dot product.
+struct a_tile {
+    int32_t packed[8];
+    float step[8];
+    float d;
+};
+
+const uint PUPS_POW3[5] = uint[5](1u, 3u, 9u, 27u, 81u);
+
+a_tile load_a_tile(const uint ib_a, const uint iqs) {
+    const uint ib_k = ib_a / 8;
+    const uint iqs_k = (ib_a % 8) * 32 + iqs * 32;
+    const uint chunk = iqs_k / 32;
+
+    a_tile t;
+    t.d = float(data_a[ib_k].d);
+    const uint codes = uint(data_a[ib_k].steps[2 * chunk]) | (uint(data_a[ib_k].steps[2 * chunk + 1]) << 8);
+
+    [[unroll]] for (uint m = 0; m < 8; ++m) {
+        int32_t packed = 0;
+        int used = 0;
+        [[unroll]] for (uint j = 0; j < 4; ++j) {
+            const uint v = iqs_k + 4 * m + j;
+            const int trit = int((uint(data_a[ib_k].qs[v / 5]) / PUPS_POW3[v % 5]) % 3) - 1;
+            used += (trit != 0) ? 1 : 0;
+            packed |= (trit & 0xFF) << int(8 * j);
+        }
+        t.packed[m] = packed;
+        const uint code = (codes >> (2 * m)) & 3u;
+        const float su = sqrt(float(max(used, 1)));
+        t.step[m] = clamp(1.0 + p.pups_levels[code] / su, 0.125, 2.0);
+    }
+    return t;
+}
+
+FLOAT_TYPE dot_a_tile(const a_tile t) {
+    float sum = 0.0;
+    [[unroll]] for (uint m = 0; m < 8; ++m) {
+        sum += float(dotPacked4x8EXT(t.packed[m], cache_b_qs[m])) * t.step[m];
+    }
+    return FLOAT_TYPE(sum * t.d * float(cache_b_ds.x));
+}
+#endif
+
 // Non-hoisted path (legacy 4/8-bit types): reproduce the base per-column
 // load+dot without an indexed a_tile array.
 FLOAT_TYPE mmvq_dot_product(const uint ib_a, const uint iqs) {

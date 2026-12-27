@@ -205,9 +205,9 @@ What it does: adds two quantized types to the fork's ggml for the ternary weight
 (`format: pack-of-pups`, version 2). `GGML_TYPE_PUPS_E = 44` holds expert rows: 256 values per block in 70
 bytes (fp16 scale, 52 bytes of base-3 trits, 16 bytes of 2-bit step codes, four values per code).
 `GGML_TYPE_PUPS_L = 45` holds rows of the row-lookup table: 128 values per block in 28 bytes (fp16 scale, 26
-bytes of trits). Both types are CPU only. `pups_e` has a dot product against Q8_K for `MUL_MAT` and
-`MUL_MAT_ID`; `pups_l` has no dot product and is read by `GET_ROWS` only, and the CPU backend refuses
-`MUL_MAT` on it.
+bytes of trits). `pups_e` has a dot product against Q8_K on the CPU for `MUL_MAT` and `MUL_MAT_ID`, and a
+Vulkan path for `MUL_MAT_ID` (patch 5). `pups_l` has no dot product and is read by `GET_ROWS` only, and the
+CPU backend refuses `MUL_MAT` on it.
 
 The 2-bit step levels are not stored in the blocks, so they are one process-wide table.
 `ggml_pups_set_levels(levels[4])` keeps the first values and returns false for different ones,
@@ -263,3 +263,55 @@ reference (the generic kernel: 1.3e-7).
    the run passed with MSVC 19.44; the build uses shared libraries (the default for a standalone checkout), so the
    test also proves that `ggml-base.dll` exports `dequantize_row_pups_*` and `ggml_pups_*`.
 6. The Engine side (`engine/models/src/pups/`) writes the blocks and `pups.levels`; this patch only reads them.
+
+## 5. Pack-of-Pups ternary experts on Vulkan
+
+What it does: adds a Vulkan compute path for the `pups_e` expert matmul (`MUL_MAT_ID` with Q8_1
+activations), so the ternary experts can run on a Vulkan device. The CPU path of patch 4 is unchanged.
+
+The shader family is `mul_mat_vec_id_pups_e_q8_1_f32` in three variants (plain, subgroup add, subgroup
+add without shared memory). It is generated from the existing `mul_mat_vecq.comp` with
+`DATA_A_PUPS_E=1` and `MUL_MAT_ID=1`, so it shares the bindings, the reduction and the workgroup choice
+with the other quantized types. `block_pups_e` (70 bytes: fp16 scale, 52 trit bytes, 16 step bytes) is
+declared in `types.glsl`. `load_a_tile` unpacks four trits per 4-byte word, `dot_a_tile` dots them with
+the Q8_1 activation words through `dotPacked4x8EXT` (`OpSDot` with `PackedVectorFormat4x8Bit`). The step
+is `clamp(1 + level[code] / sqrt(used), 0.125, 2)` per group of four values, as on the CPU.
+
+The step levels are one process-wide table (`ggml_pups_levels_data`), so they travel in the push
+constants of the matvec pipelines (`pups_levels[4]` after the last field of `vk_mat_vec_push_constants`
+and `vk_mat_vec_id_push_constants`) instead of in a buffer. The host fills them from
+`ggml_pups_levels_data()` on every dispatch.
+
+The ternary experts have no F32 kernel and no multi-column kernel, so `quantize_y` is forced for
+`pups_e` (Q8_1 activations) and the `mul_mat_vec_id` path is used for every batch size, including
+prompt processing.
+
+Measured on 2026-12-27 (Intel Arc B390, Windows, the imported 35B.A3B product, 40 layers, MTP off):
+- single `MUL_MAT_ID` over 64 real expert blocks, 8 rows: GPU max abs error 0.0067 against a double
+  reference, CPU q8_K 0.0030. The difference is the activation quantization (Q8_1 on the GPU, Q8_K on
+  the CPU). The same 8 rows with zero levels and with 3 tokens x 2 experts match as well.
+- full model logits, 5-token prompt, 248320-token vocabulary: cosine 0.9988, KL 0.0093, same top-1,
+  top-10 10/10, top-50 48/50.
+- speed, 128-token prompt, 32 generated tokens, `llama_decode` + `llama_synchronize` per token:
+  GPU prefill 36 t/s and generation 14.4 t/s; CPU 32 t/s and 7.7 t/s. The dense Q8_0 weights (2.97 GB
+  per token) dominate both; the experts are 0.27 GB per token.
+
+| File | Kind | Change |
+|---|---|---|
+| `ggml/src/ggml-vulkan/vulkan-shaders/types.glsl` | upstream, appended | `block_pups_e`, `QUANT_K_PUPS_E 256`, `QUANT_R_PUPS_E 1`, and the `DATA_A_PUPS_E` block (`QUANT_K`, `QUANT_R`, `QUANT_AUXF 1`, `A_TYPE block_pups_e`) |
+| `ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vecq_funcs.glsl` | upstream, appended | `get_dm`, `PUPS_POW3`, `a_tile`, `load_a_tile` and `dot_a_tile` for `DATA_A_PUPS_E` |
+| `ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vecq.comp` | upstream, 2 lines | `K_PER_ITER 32` for `DATA_A_PUPS_E` |
+| `ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_base.glsl` | upstream, 1 line | `float pups_levels[4];` at the end of the push constant block |
+| `ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h` | upstream, 2 places | the same field in `vk_mat_vec_push_constants` and `vk_mat_vec_id_push_constants` |
+| `ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp` | upstream, 2 places | the three shader variants with their arrays in the generated header and source |
+| `ggml/src/ggml-vulkan/ggml-vulkan.cpp` | upstream, 6 places | `extern "C" const float * ggml_pups_levels_data(void);`; the pipeline creation next to the other Q8_1 types; `case GGML_TYPE_PUPS_E:` in both switches of `ggml_vk_get_dequantize_mul_mat_vec_id` and in the `MUL_MAT_ID` whitelist of `supports_op`; `quantize_y` forced for `pups_e` in `ggml_vk_mul_mat_vec_id_q_f16`; the levels in the push constants and the expert loop for any batch size; `ggml_vk_use_mul_mat_vec_id` true for `pups_e` |
+
+### Re-apply after an upstream merge
+
+1. `git grep -n "cluaiz:" -- ggml/src/ggml-vulkan` lists the marked lines. The shader block is one
+   `#if defined(DATA_A_PUPS_E)` section in `mul_mat_vecq_funcs.glsl`.
+2. `load_a_tile` must not touch `cache_b_qs`: `iter()` loads the activation block after it. A dot in
+   `load_a_tile` reads undefined values (it did, and the output was noise).
+3. The push constant field must stay at the end of both structs, at the same offset in C++ and GLSL.
+4. Run `test-pups-quants` (CPU) and a Vulkan `MUL_MAT_ID` with `pups_e`; `cluaiz bench --placements`
+   with a `--features vulkan` build compares the GPU and CPU placements.
