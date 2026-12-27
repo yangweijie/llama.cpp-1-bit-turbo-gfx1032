@@ -696,7 +696,15 @@ struct a_tile {
     float d;
 };
 
-const uint PUPS_POW3[5] = uint[5](1u, 3u, 9u, 27u, 81u);
+// The five base-3 digits of a byte as five 2-bit codes (digit 0 in the low bits). The byte value
+// is the base-3 number itself, so b / 3^d is a multiply and a shift, exact for b < 243.
+uint pups_pack(const uint b) {
+    const uint q1 = (b * 171u) >> 9;
+    const uint q2 = (q1 * 171u) >> 9;
+    const uint q3 = (q2 * 171u) >> 9;
+    const uint q4 = (q3 * 171u) >> 9;
+    return (b - 3u * q1) | ((q1 - 3u * q2) << 2) | ((q2 - 3u * q3) << 4) | ((q3 - 3u * q4) << 6) | (q4 << 8);
+}
 
 a_tile load_a_tile(const uint ib_a, const uint iqs) {
     const uint ib_k = ib_a / 8;
@@ -707,16 +715,36 @@ a_tile load_a_tile(const uint ib_a, const uint iqs) {
     t.d = float(data_a[ib_k].d);
     const uint codes = uint(data_a[ib_k].steps[2 * chunk]) | (uint(data_a[ib_k].steps[2 * chunk + 1]) << 8);
 
+    // Byte k of the block holds values 5k..5k+4, so packing eight bytes at 10 bits each puts the
+    // code of value v at bit 2*(v - 5*base). The chunk starts at digit rem of byte base, so the
+    // 64 bits from bit 2*rem are its 32 codes, two bits each, four codes per word.
+    const uint base = iqs_k / 5;
+    const uint rem = iqs_k - 5 * base;
+    const uint p0 = pups_pack(uint(data_a[ib_k].qs[base + 0]));
+    const uint p1 = pups_pack(uint(data_a[ib_k].qs[base + 1]));
+    const uint p2 = pups_pack(uint(data_a[ib_k].qs[base + 2]));
+    const uint p3 = pups_pack(uint(data_a[ib_k].qs[base + 3]));
+    const uint p4 = pups_pack(uint(data_a[ib_k].qs[base + 4]));
+    const uint p5 = pups_pack(uint(data_a[ib_k].qs[base + 5]));
+    const uint p6 = pups_pack(uint(data_a[ib_k].qs[base + 6]));
+    const uint p7 = pups_pack(uint(data_a[ib_k].qs[base + 7]));
+    const uint w0 = p0 | (p1 << 10) | (p2 << 20) | (p3 << 30);
+    const uint w1 = (p3 >> 2) | (p4 << 8) | (p5 << 18) | (p6 << 28);
+    const uint w2 = (p6 >> 4) | (p7 << 6);
+    const uint s = 2 * rem;
+    const uint acc_lo = (s == 0) ? w0 : ((w0 >> s) | (w1 << (32 - s)));
+    const uint acc_hi = (s == 0) ? w1 : ((w1 >> s) | (w2 << (32 - s)));
+
     [[unroll]] for (uint m = 0; m < 8; ++m) {
-        int32_t packed = 0;
-        int used = 0;
-        [[unroll]] for (uint j = 0; j < 4; ++j) {
-            const uint v = iqs_k + 4 * m + j;
-            const int trit = int((uint(data_a[ib_k].qs[v / 5]) / PUPS_POW3[v % 5]) % 3) - 1;
-            used += (trit != 0) ? 1 : 0;
-            packed |= (trit & 0xFF) << int(8 * j);
-        }
-        t.packed[m] = packed;
+        const uint word = (m < 4) ? acc_lo : acc_hi;
+        const uint g = (word >> (8 * (m & 3))) & 0xFFu;
+        // the four 2-bit codes of the byte to four bytes, one code per byte
+        const uint c4 = (g & 0x03u) | ((g & 0x0Cu) << 6) | ((g & 0x30u) << 12) | ((g & 0xC0u) << 18);
+        const uint nz = c4 ^ 0x01010101u;
+        const int used = int(bitCount((nz | (nz >> 1)) & 0x01010101u));
+        // the trit is code - 1 as a signed byte. Setting 0x80 in every byte before the subtract
+        // keeps the borrow inside its own byte; the xor clears it again.
+        t.packed[m] = int32_t(((c4 | 0x80808080u) - 0x01010101u) ^ 0x80808080u);
         const uint code = (codes >> (2 * m)) & 3u;
         const float su = sqrt(float(max(used, 1)));
         t.step[m] = clamp(1.0 + p.pups_levels[code] / su, 0.125, 2.0);
