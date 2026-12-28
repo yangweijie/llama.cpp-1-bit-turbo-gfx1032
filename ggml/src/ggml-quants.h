@@ -72,6 +72,8 @@ GGML_API void dequantize_row_pups_e(const block_pups_e * GGML_RESTRICT x, float 
 GGML_API void dequantize_row_pups_l(const block_pups_l * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
 // levels set by ggml_pups_set_levels(), NULL when none are set
 GGML_API const float * ggml_pups_levels_data(void);
+// FITQ 1.0 t3 SyAv mirror (cluaiz: fork-only, see CLUAIZ_PATCHES.md)
+GGML_API void dequantize_row_fitq_t3(const block_fitq_t3 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
 
 GGML_API void dequantize_row_iq2_xxs(const block_iq2_xxs * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
 GGML_API void dequantize_row_iq2_xs (const block_iq2_xs  * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);

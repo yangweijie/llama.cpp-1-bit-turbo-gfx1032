@@ -215,6 +215,29 @@ typedef pthread_t ggml_thread_t;
 #include <TargetConditionals.h>
 #endif
 
+// cluaiz: FITQ 1.0 t3 SyAv mirror CPU reference dot product (see CLUAIZ_PATCHES.md)
+extern void dequantize_row_fitq_t3(const block_fitq_t3 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
+
+static void ggml_vec_dot_fitq_t3_f32(int n, float * GGML_RESTRICT s, size_t bs,
+                                     const void * GGML_RESTRICT x, size_t bx,
+                                     const void * GGML_RESTRICT y, size_t by, int nrc) {
+    assert(n % 256 == 0);
+    assert(nrc == 1);
+    (void) bs;
+    (void) nrc;
+    const block_fitq_t3 * xb = (const block_fitq_t3 *) x;
+    const float * yf = (const float *) ((const char *) y + by);
+    float sum = 0.0f;
+    for (int i = 0; i < n; i += 256) {
+        float v[256];
+        dequantize_row_fitq_t3(xb + i / 256, v, 256);
+        for (int j = 0; j < 256; ++j) {
+            sum += v[j] * yf[i + j];
+        }
+    }
+    *s = sum;
+}
+
 static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
     [GGML_TYPE_F32] = {
         .from_float               = (ggml_from_float_t) ggml_cpu_fp32_to_fp32,
@@ -427,6 +450,11 @@ static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
     },
     [GGML_TYPE_PUPS_L] = {
         .vec_dot                  = NULL, // row lookup only, see ggml_compute_forward_get_rows
+        .vec_dot_type             = GGML_TYPE_F32,
+        .nrows                    = 1,
+    },
+    [GGML_TYPE_FITQ_T3] = {
+        .vec_dot                  = ggml_vec_dot_fitq_t3_f32,
         .vec_dot_type             = GGML_TYPE_F32,
         .nrows                    = 1,
     },

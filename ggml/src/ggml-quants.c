@@ -2533,6 +2533,67 @@ static inline float pups_step(const float * levels, int code, int used) {
     return step < 0.125f ? 0.125f : (step > 2.0f ? 2.0f : step);
 }
 
+// FITQ 1.0 t3 SyAv mirror: 256-value ring per block, orthonormal FWHT-256 (cluaiz: fork-only)
+static inline uint32_t fitq_extract_msb(const uint32_t * w, int start, int count) {
+    const int wi = start >> 5;
+    const int bo = start & 31;
+    const uint64_t hi = w[wi];
+    const uint64_t lo = (bo + count > 32) ? w[wi + 1] : 0;
+    const uint64_t pair = (hi << 32) | lo;
+    const uint64_t mask = (count == 32) ? 0xFFFFFFFFull : ((1ull << count) - 1);
+    return (uint32_t) ((pair >> (64 - bo - count)) & mask);
+}
+
+static inline uint32_t fitq_circular_window(const uint32_t * w, int total_bits, int end_bit, int L) {
+    if (end_bit >= L) {
+        return fitq_extract_msb(w, end_bit - L, L);
+    }
+    const int wrap = L - end_bit;
+    const uint32_t hi = fitq_extract_msb(w, total_bits - wrap, wrap);
+    const uint32_t lo = fitq_extract_msb(w, 0, end_bit);
+    return (hi << end_bit) | lo;
+}
+
+static inline uint32_t fitq_syav_step(uint32_t x, int t) {
+    static const uint32_t k[4] = { 0x229C08B7u, 0x1721C301u, 0x1CBE79B1u, 0xEF93FDEDu };
+    const uint32_t p = x * k[t & 3];
+    return ((p & 0x87878787u) * 0x11u) + p;
+}
+
+void dequantize_row_fitq_t3(const block_fitq_t3 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % 256 == 0);
+    const int64_t nb = k / 256;
+
+    for (int64_t i = 0; i < nb; ++i) {
+        const uint32_t * w = x[i].qs;
+        const float scale = GGML_FP16_TO_FP32(x[i].s_row) * GGML_FITQ_T3_UNIT;
+        float v[256];
+        for (int t = 0; t < 64; ++t) {
+            const uint32_t state = fitq_circular_window(w, 768, (t + 1) * 12, 32);
+            const uint32_t r = fitq_syav_step(state, t);
+            v[4 * t + 0] = ((float) (r & 0xFF)        - GGML_FITQ_T3_CENTRE) * scale;
+            v[4 * t + 1] = ((float) ((r >> 8) & 0xFF)  - GGML_FITQ_T3_CENTRE) * scale;
+            v[4 * t + 2] = ((float) ((r >> 16) & 0xFF) - GGML_FITQ_T3_CENTRE) * scale;
+            v[4 * t + 3] = ((float) ((r >> 24) & 0xFF) - GGML_FITQ_T3_CENTRE) * scale;
+        }
+        // Orthonormal Sylvester Hadamard H_256 (same as FITQ 1.0 §7.1)
+        for (int h = 1; h < 256; h <<= 1) {
+            for (int b = 0; b < 256; b += 2 * h) {
+                for (int j = 0; j < h; ++j) {
+                    const float u = v[b + j];
+                    const float t = v[b + j + h];
+                    v[b + j]     = u + t;
+                    v[b + j + h] = u - t;
+                }
+            }
+        }
+        for (int j = 0; j < 256; ++j) {
+            y[j] = v[j] * (1.0f / 16.0f);
+        }
+        y += 256;
+    }
+}
+
 void dequantize_row_pups_e(const block_pups_e * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
     assert(k % 256 == 0);
     const int64_t nb = k / 256;

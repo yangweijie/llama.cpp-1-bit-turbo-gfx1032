@@ -761,6 +761,96 @@ FLOAT_TYPE dot_a_tile(const a_tile t) {
 }
 #endif
 
+// cluaiz: FITQ 1.0 t3 SyAv mirror for dense weights (see CLUAIZ_PATCHES.md).
+// One 256-value block = 24 u32 words (768-bit tail-biting trellis) + fp16 s_row.
+// SyAv produces q in the rotated basis; orthonormal FWHT-256 restores the
+// original-basis weights before the Q8_1 activation dot product.
+#if defined(DATA_A_FITQ_T3)
+#define FITQ_T3_UNIT 0.02391774f
+#define FITQ_T3_CENTRE (32347.0f / 256.0f)
+
+FLOAT_TYPE get_dm(uint ib) {
+    return FLOAT_TYPE(float(data_a[ib / 8].s_row));
+}
+
+struct a_tile {
+    float val[32];
+    float d;
+};
+
+uint fitq_extract_msb(const uint blk, const int start, const int count) {
+    const int wi = start >> 5;
+    const int bo = start & 31;
+    const uint32_t hi = data_a[blk].qs[wi];
+    const uint32_t lo = (bo + count > 32) ? data_a[blk].qs[(wi + 1) % 24] : 0u;
+    const uint mask = (count == 32) ? 0xFFFFFFFFu : ((1u << count) - 1u);
+    const uint pair = (bo == 0) ? hi : ((hi << bo) | (lo >> (32 - bo)));
+    return (pair >> (32 - count)) & mask;
+}
+
+uint fitq_circular_window(const uint blk, const int end_bit) {
+    if (end_bit >= 32) {
+        return fitq_extract_msb(blk, end_bit - 32, 32);
+    }
+    const int wrap = 32 - end_bit;
+    return (fitq_extract_msb(blk, 768 - wrap, wrap) << end_bit) | fitq_extract_msb(blk, 0, end_bit);
+}
+
+a_tile load_a_tile(const uint ib_a, const uint iqs) {
+    // iter() addresses 32-value segments of a 256-value block: 8 segments per block.
+    const uint blk = ib_a / 8;
+    const uint seg = ib_a % 8;
+    const float scale = float(data_a[blk].s_row) * FITQ_T3_UNIT * (1.0f / 16.0f);
+
+    float v[256];
+    for (int t = 0; t < 64; ++t) {
+        const uint state = fitq_circular_window(blk, (t + 1) * 12);
+        const uint p = state * ((t & 3) == 0 ? 0x229C08B7u :
+                                (t & 3) == 1 ? 0x1721C301u :
+                                (t & 3) == 2 ? 0x1CBE79B1u : 0xEF93FDEDu);
+        const uint r = ((p & 0x87878787u) * 0x11u) + p;
+        v[4 * t + 0] = (float(r & 0xFFu)        - FITQ_T3_CENTRE) * scale;
+        v[4 * t + 1] = (float((r >> 8) & 0xFFu)  - FITQ_T3_CENTRE) * scale;
+        v[4 * t + 2] = (float((r >> 16) & 0xFFu) - FITQ_T3_CENTRE) * scale;
+        v[4 * t + 3] = (float((r >> 24) & 0xFFu) - FITQ_T3_CENTRE) * scale;
+    }
+    // Orthonormal Sylvester Hadamard H_256
+    [[unroll]] for (int h = 1; h < 256; h <<= 1) {
+        for (int b = 0; b < 256; b += 2 * h) {
+            [[unroll]] for (int j = 0; j < h; ++j) {
+                const float u = v[b + j];
+                const float w = v[b + j + h];
+                v[b + j]     = u + w;
+                v[b + j + h] = u - w;
+            }
+        }
+    }
+
+    a_tile t;
+    t.d = 1.0f;
+    for (uint m = 0; m < 8; ++m) {
+        const uint base = seg * 32 + 4 * m;
+        t.val[4 * m + 0] = v[base + 0];
+        t.val[4 * m + 1] = v[base + 1];
+        t.val[4 * m + 2] = v[base + 2];
+        t.val[4 * m + 3] = v[base + 3];
+    }
+    return t;
+}
+
+FLOAT_TYPE dot_a_tile(const a_tile t) {
+    float sum = 0.0f;
+    [[unroll]] for (uint m = 0; m < 8; ++m) {
+        const int32_t b = cache_b_qs[m];
+        sum += t.val[4 * m + 0] * float((b << 24) >> 24);
+        sum += t.val[4 * m + 1] * float((b << 16) >> 24);
+        sum += t.val[4 * m + 2] * float((b << 8)  >> 24);
+        sum += t.val[4 * m + 3] * float(b >> 24);
+    }
+    return FLOAT_TYPE(sum * t.d * float(cache_b_ds.x));
+}
+#endif
+
 // Non-hoisted path (legacy 4/8-bit types): reproduce the base per-column
 // load+dot without an indexed a_tile array.
 FLOAT_TYPE mmvq_dot_product(const uint ib_a, const uint iqs) {

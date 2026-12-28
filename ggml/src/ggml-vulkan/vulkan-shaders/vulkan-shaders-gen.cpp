@@ -1295,6 +1295,13 @@ void process_shaders() {
             string_to_spv("mul_mat_vec_id_" + tname + "_c" + nc + "_q8_1_f32_subgroup_no_shmem", "mul_mat_vec_id_pups_e_c.comp", merge_maps(c_dict, {{"USE_SUBGROUP_ADD_NO_SHMEM", "1"}}));
         }
     }
+    // cluaiz: FITQ 1.0 t3 SyAv mirror for dense weights (see CLUAIZ_PATCHES.md)
+    {
+        const std::map<std::string, std::string> f3_dict = {{"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV2", "vec2"}, {"DATA_A_FITQ_T3", "1"}, {"D_TYPE", "float"}, {"ACC_TYPE", "float"}};
+        string_to_spv("mul_mat_vec_fitq_t3_q8_1_f32", "mul_mat_vecq.comp", f3_dict);
+        string_to_spv("mul_mat_vec_fitq_t3_q8_1_f32_subgroup", "mul_mat_vecq.comp", merge_maps(f3_dict, {{"USE_SUBGROUP_ADD", "1"}}));
+        string_to_spv("mul_mat_vec_fitq_t3_q8_1_f32_subgroup_no_shmem", "mul_mat_vecq.comp", merge_maps(f3_dict, {{"USE_SUBGROUP_ADD_NO_SHMEM", "1"}}));
+    }
 #endif
 
     for (auto &c : compiles) {
@@ -1464,6 +1471,13 @@ void write_output_files() {
                 src << "const uint64_t " << aname << "_len[3] =  {" << sname << "_len,  " << sname << "_subgroup_len, " << sname << "_subgroup_no_shmem_len};\n";
             }
         }
+    }
+    // cluaiz: FITQ 1.0 t3 dense mirror shaders are compiled explicitly in process_shaders()
+    hdr << "extern const void * arr_dmmv_fitq_t3_q8_1_f32_data[3];\n";
+    hdr << "extern const uint64_t arr_dmmv_fitq_t3_q8_1_f32_len[3];\n";
+    if (basename(input_filepath) == "mul_mat_vec.comp") {
+        src << "const void * arr_dmmv_fitq_t3_q8_1_f32_data[3] = {mul_mat_vec_fitq_t3_q8_1_f32_data, mul_mat_vec_fitq_t3_q8_1_f32_subgroup_data, mul_mat_vec_fitq_t3_q8_1_f32_subgroup_no_shmem_data};\n";
+        src << "const uint64_t arr_dmmv_fitq_t3_q8_1_f32_len[3] = {mul_mat_vec_fitq_t3_q8_1_f32_len, mul_mat_vec_fitq_t3_q8_1_f32_subgroup_len, mul_mat_vec_fitq_t3_q8_1_f32_subgroup_no_shmem_len};\n";
     }
 #endif
 

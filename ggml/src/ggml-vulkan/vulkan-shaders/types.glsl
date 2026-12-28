@@ -112,6 +112,22 @@ struct block_pups_e
 #define A_TYPE block_pups_e
 #endif
 
+// cluaiz: FITQ 1.0 t3 SyAv mirror for dense weights (see CLUAIZ_PATCHES.md)
+#define QUANT_K_FITQ_T3 256
+#define QUANT_R_FITQ_T3 1
+struct block_fitq_t3
+{
+    uint32_t qs[24];
+    float16_t s_row;
+    uint16_t pad;
+};
+#if defined(DATA_A_FITQ_T3)
+#define QUANT_K QUANT_K_FITQ_T3
+#define QUANT_R QUANT_R_FITQ_T3
+#define QUANT_AUXF 1
+#define A_TYPE block_fitq_t3
+#endif
+
 #define QUANT_K_Q4_1 32
 #define QUANT_R_Q4_1 2
 

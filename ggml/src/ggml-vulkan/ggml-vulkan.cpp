@@ -3629,6 +3629,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                     {GGML_TYPE_IQ1_S,  "mul_mat_vec_iq1_s_q8_1_f32",  arr_dmmv_iq1_s_q8_1_f32_len[reduc],  arr_dmmv_iq1_s_q8_1_f32_data[reduc],  rm_iq_int(i)},
                     {GGML_TYPE_IQ1_M,  "mul_mat_vec_iq1_m_q8_1_f32",  arr_dmmv_iq1_m_q8_1_f32_len[reduc],  arr_dmmv_iq1_m_q8_1_f32_data[reduc],  rm_iq_int(i)},
                     {GGML_TYPE_IQ4_XS, "mul_mat_vec_iq4_xs_q8_1_f32", arr_dmmv_iq4_xs_q8_1_f32_len[reduc], arr_dmmv_iq4_xs_q8_1_f32_data[reduc], rm_stdq_int},
+                    // cluaiz: FITQ 1.0 t3 SyAv mirror for dense weights, see CLUAIZ_PATCHES.md
+                    {GGML_TYPE_FITQ_T3, "mul_mat_vec_fitq_t3_q8_1_f32", arr_dmmv_fitq_t3_q8_1_f32_len[reduc], arr_dmmv_fitq_t3_q8_1_f32_data[reduc], rm_stdq_int},
                 };
 
                 const bool use_four_rows = is_rdna3_or_4 && i >= 4;
@@ -6607,6 +6609,7 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context * 
             case GGML_TYPE_IQ1_S:
             case GGML_TYPE_IQ1_M:
             case GGML_TYPE_IQ4_XS:
+            case GGML_TYPE_FITQ_T3: // cluaiz: FITQ 1.0 t3 SyAv mirror, see CLUAIZ_PATCHES.md
                 break;
             default:
                 return nullptr;
@@ -6643,6 +6646,7 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context * 
         case GGML_TYPE_TQ1_0:
         case GGML_TYPE_TQ2_0:
         case GGML_TYPE_F8_E4M3:
+        case GGML_TYPE_FITQ_T3: // cluaiz: FITQ 1.0 t3 SyAv mirror, see CLUAIZ_PATCHES.md
             break;
         default:
             return nullptr;
@@ -6735,6 +6739,7 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec_id(ggml_backend_vk_context
         case GGML_TYPE_TQ2_0:
         case GGML_TYPE_F8_E4M3:
         case GGML_TYPE_PUPS_E: // cluaiz: fork-only ternary experts, see CLUAIZ_PATCHES.md (patch 5)
+        case GGML_TYPE_FITQ_T3: // cluaiz: FITQ 1.0 t3 SyAv mirror, see CLUAIZ_PATCHES.md
             break;
         default:
             return nullptr;
@@ -7956,7 +7961,8 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
 
     const ggml_type y_kernel_type = widen_bf16 ? GGML_TYPE_F32 : src1->type;
     const bool f16_f32_kernel = y_kernel_type == GGML_TYPE_F32;
-    bool quantize_y = ctx->device->integer_dot_signed && src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src1) && !y_non_contig && (ne11 * ne10) % 4 == 0 && (swap_inputs || ggml_vk_src1_prec_allows_q8(dst)) && ggml_vk_should_use_mmvq(ctx->device, ne01, ne11, ne10, src0->type);
+    // cluaiz: FITQ t3 dense mirror must use the Q8_1 MMVQ path on Intel Windows
+    bool quantize_y = ctx->device->integer_dot_signed && src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src1) && !y_non_contig && (ne11 * ne10) % 4 == 0 && (swap_inputs || ggml_vk_src1_prec_allows_q8(dst)) && (src0->type == GGML_TYPE_FITQ_T3 || ggml_vk_should_use_mmvq(ctx->device, ne01, ne11, ne10, src0->type));
 
     vk_pipeline to_fp16_vk_0 = nullptr;
     vk_pipeline to_fp16_vk_1 = nullptr;

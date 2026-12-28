@@ -5592,6 +5592,7 @@ void ggml_compute_forward_get_rows(
         // cluaiz: fork-only types, see CLUAIZ_PATCHES.md
         case GGML_TYPE_PUPS_E:
         case GGML_TYPE_PUPS_L:
+        case GGML_TYPE_FITQ_T3:
             {
                 ggml_compute_forward_get_rows_q(params, dst);
             } break;

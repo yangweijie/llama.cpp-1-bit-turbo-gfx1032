@@ -262,7 +262,8 @@ extern "C" {
         GGML_TYPE_F8_E4M3 = 43,
         GGML_TYPE_PUPS_E  = 44, // cluaiz: ternary experts of a Pack-of-Pups pack, CPU only, see CLUAIZ_PATCHES.md
         GGML_TYPE_PUPS_L  = 45, // cluaiz: ternary row-lookup table of a Pack-of-Pups pack, CPU only, see CLUAIZ_PATCHES.md
-        GGML_TYPE_COUNT   = 46,
+        GGML_TYPE_FITQ_T3 = 46, // cluaiz: FITQ 1.0 t3 SyAv 3-bpw mirror for dense weights, see CLUAIZ_PATCHES.md
+        GGML_TYPE_COUNT   = 47,
     };
 
     // [TAG_GGML_PREC]

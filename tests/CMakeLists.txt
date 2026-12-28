@@ -406,6 +406,8 @@ if (NOT GGML_BACKEND_DL AND GGML_CPU)
     # cluaiz: Pack-of-Pups ternary types, see CLUAIZ_PATCHES.md
     llama_build(test-pups-quants.cpp LINK ggml ggml-cpu)
     llama_test(test-pups-quants LABEL pups)
+    llama_build(test-fitq-t3.cpp LINK ggml ggml-cpu)
+    llama_test(test-fitq-t3 LABEL pups)
 endif()
 
 # libmtmd

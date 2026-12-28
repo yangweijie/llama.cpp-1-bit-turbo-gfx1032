@@ -299,6 +299,18 @@ typedef struct {
 } block_pups_e;
 static_assert(sizeof(block_pups_e) == 70, "wrong pups_e block size/padding");
 
+// FITQ 1.0 t3 SyAv mirror: one 256-value ring of a dense row (rot_in=256, rot_out=1).
+// 64 steps x 12-bit tail-biting symbols = 768 bits = 24 u32 words, plus one fp16
+// row scale. The shared fp32 unit is GGML_FITQ_T3_UNIT.
+#define GGML_FITQ_T3_UNIT 0.02391774f
+#define GGML_FITQ_T3_CENTRE (32347.0f / 256.0f)
+typedef struct {
+    uint32_t qs[24];    // 768-bit tail-biting trellis stream, MSB-first
+    ggml_half s_row;    // fp16 per-row scale of the rotated basis
+    uint16_t pad;       // zero padding, 4-byte aligned
+} block_fitq_t3;
+static_assert(sizeof(block_fitq_t3) == 100, "wrong fitq_t3 block size/padding");
+
 // 128 values per block, row lookup table
 typedef struct {
     ggml_half d;        // scale, one per block
